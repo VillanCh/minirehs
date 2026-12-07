@@ -644,10 +644,16 @@ func commonPrefixLen(a, b string) int {
 	if len(b) < n {
 		n = len(b)
 	}
-	for i := 0; i < n; i++ {
-		if a[i] != b[i] {
-			return i
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	// Never split inside a multi-byte UTF-8 rune: if mismatch occurred at a UTF-8
+	// continuation byte (10xxxxxx), step back to the leading rune-start byte!
+	if (i < len(a) && (a[i]&0xC0) == 0x80) || (i < len(b) && (b[i]&0xC0) == 0x80) {
+		for i > 0 && (a[i]&0xC0) == 0x80 {
+			i--
 		}
 	}
-	return n
+	return i
 }
