@@ -1,0 +1,431 @@
+package ragel
+
+import (
+	"errors"
+
+	"github.com/yaklang/minirehs"
+)
+
+// Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
+// for executing a compiled *Program.
+type Scratch struct {
+	rehsScratch minirehs.Scratch
+	onMatch     minirehs.MatchHandler
+	hitBuf      []minirehs.Match
+
+	// Per-(chain, step) frontier tracking the latest match.To byte offset (-1 = unreached):
+	stepLastTo      []int32
+	stepUnfencedTo  []int32
+	stepUnfStart    []int32
+	maxStepReached  []uint8
+	maxUnfencedStep []uint8
+	lastHitEnd      []int32
+	lastUnfencedEnd []int32
+
+	// Exported per-scan feature outputs (length == Program.NumChains()):
+	ChainDepth        []float32 // Normalized max progression depth: maxStep / totalSteps in [0, 1]
+	ChainHits         []uint16  // Number of full end-to-end completions of each chain
+	UnfencedDepth     []float32 // Max progression depth reached strictly outside code fences
+	UnfencedHits      []uint16  // Full completions reached strictly outside code fences
+	FencedHits        []uint16  // Full completions occurring inside ``` / <code> / <pre> fences
+	UnfencedSpanFrom  []int32   // Byte start of highest-depth unfenced match per chain (-1 if none)
+	UnfencedSpanTo    []int32   // Byte end of highest-depth unfenced match per chain (-1 if none)
+	CatHits           [MaxCategories]uint16
+	Bigram            [MaxCategories][MaxCategories]uint16 // 2nd-order category transition counts
+	TotalFenceToggles uint16
+}
+
+// NewScratch allocates a reusable per-goroutine Scratch bound to this Program.
+func (p *Program) NewScratch() (*Scratch, error) {
+	if p == nil || p.db == nil {
+		return nil, errors.New("ragel.NewScratch: nil Program")
+	}
+	rs, err := p.db.NewScratch()
+	if err != nil {
+		return nil, err
+	}
+	nc := p.numChains
+	ns := p.totalStepSlots
+	sc := &Scratch{
+		rehsScratch:      rs,
+		hitBuf:           make([]minirehs.Match, 0, 128),
+		stepLastTo:       make([]int32, ns),
+		stepUnfencedTo:   make([]int32, ns),
+		stepUnfStart:     make([]int32, ns),
+		maxStepReached:   make([]uint8, nc),
+		maxUnfencedStep:  make([]uint8, nc),
+		lastHitEnd:       make([]int32, nc),
+		lastUnfencedEnd:  make([]int32, nc),
+		ChainDepth:       make([]float32, nc),
+		ChainHits:        make([]uint16, nc),
+		UnfencedDepth:    make([]float32, nc),
+		UnfencedHits:     make([]uint16, nc),
+		FencedHits:       make([]uint16, nc),
+		UnfencedSpanFrom: make([]int32, nc),
+		UnfencedSpanTo:   make([]int32, nc),
+	}
+	// Pre-bind method value once so p.db.Scan never escapes a per-call closure!
+	sc.onMatch = sc.collectMatch
+	return sc, nil
+}
+
+func (sc *Scratch) collectMatch(m minirehs.Match) bool {
+	sc.hitBuf = append(sc.hitBuf, m)
+	return true
+}
+
+// Close releases the underlying native minirehs.Scratch resources.
+func (sc *Scratch) Close() error {
+	if sc != nil && sc.rehsScratch != nil {
+		err := sc.rehsScratch.Close()
+		sc.rehsScratch = nil
+		return err
+	}
+	return nil
+}
+
+func (sc *Scratch) reset(nc, ns int) {
+	sc.hitBuf = sc.hitBuf[:0]
+	for i := 0; i < ns; i++ {
+		sc.stepLastTo[i] = -1
+		sc.stepUnfencedTo[i] = -1
+		sc.stepUnfStart[i] = -1
+	}
+	for i := 0; i < nc; i++ {
+		sc.maxStepReached[i] = 0
+		sc.maxUnfencedStep[i] = 0
+		sc.lastHitEnd[i] = -1
+		sc.lastUnfencedEnd[i] = -1
+		sc.ChainDepth[i] = 0
+		sc.ChainHits[i] = 0
+		sc.UnfencedDepth[i] = 0
+		sc.UnfencedHits[i] = 0
+		sc.FencedHits[i] = 0
+		sc.UnfencedSpanFrom[i] = -1
+		sc.UnfencedSpanTo[i] = -1
+	}
+	sc.CatHits = [MaxCategories]uint16{}
+	sc.Bigram = [MaxCategories][MaxCategories]uint16{}
+	sc.TotalFenceToggles = 0
+}
+
+// Scan scans data starting with an empty ContextFlag (0) and populates sc.
+func (p *Program) Scan(data []byte, sc *Scratch) error {
+	_, err := p.ScanWithContext(data, 0, sc)
+	return err
+}
+
+// ScanWithContext scans data in a single pass, carrying initCtx into the state machine
+// and returning the resulting endCtx (enabling seamless ``` fence tracking across segments).
+func (p *Program) ScanWithContext(data []byte, initCtx ContextFlag, sc *Scratch) (ContextFlag, error) {
+	if p == nil || p.db == nil {
+		return initCtx, errors.New("ragel.ScanWithContext: nil Program")
+	}
+	if sc == nil {
+		return initCtx, errors.New("ragel.ScanWithContext: nil Scratch")
+	}
+	sc.reset(p.numChains, p.totalStepSlots)
+	if len(data) == 0 {
+		return initCtx, nil
+	}
+
+	if err := p.db.Scan(data, sc.rehsScratch, sc.onMatch); err != nil {
+		return initCtx, err
+	}
+
+	hits := sc.hitBuf
+	if len(hits) == 0 {
+		return initCtx, nil
+	}
+
+	// Verify monotonic (From asc, To asc, gateFirst, ID asc) ordering in O(N);
+	// if multi-bucket Teddy or composite engines emitted out-of-order matches, sort in-place (0 allocs).
+	needSort := false
+	for i := 1; i < len(hits); i++ {
+		if matchLess(hits[i], hits[i-1], p.patMeta) {
+			needSort = true
+			break
+		}
+	}
+	if needSort {
+		sortMatchesInPlace(hits, p.patMeta)
+	}
+
+	ctx := initCtx
+	hasPrevCat := false
+	var prevCat CategoryID
+	prevCatFrom := -1
+	dataLen := int32(len(data))
+
+	for i := 0; i < len(hits); i++ {
+		m := hits[i]
+		pid := int(m.ID)
+		if pid < 0 || pid >= len(p.patMeta) {
+			continue
+		}
+		meta := p.patMeta[pid]
+
+		// Handle unlocated PCRE2-only existence fallback matches (From < 0)
+		mFrom := int32(m.From)
+		mTo := int32(m.To)
+		unlocated := mFrom < 0
+		if unlocated {
+			mFrom = 0
+			mTo = dataLen
+		}
+
+		// 1. Inline Ragel ContextFlag Gate transitions
+		if meta.gOp != gateNone {
+			switch meta.gOp {
+			case gateToggle:
+				ctx ^= meta.gFlag
+				if meta.gFlag&CtxCodeFenceMask != 0 {
+					sc.TotalFenceToggles++
+				}
+			case gateEnter:
+				if ctx&meta.gFlag == 0 {
+					ctx |= meta.gFlag
+					if meta.gFlag&CtxCodeFenceMask != 0 {
+						sc.TotalFenceToggles++
+					}
+				}
+			case gateExit:
+				if ctx&meta.gFlag != 0 {
+					ctx &^= meta.gFlag
+					if meta.gFlag&CtxCodeFenceMask != 0 {
+						sc.TotalFenceToggles++
+					}
+				}
+			}
+		}
+
+		isFenced := (ctx & CtxCodeFenceMask) != 0
+
+		// 2. 1st-order Category hits & 2nd-order Bigram[prevCat][cat] matrix
+		if meta.primaryCat > 0 {
+			cat := CategoryID(meta.primaryCat - 1)
+			if int(mFrom) != prevCatFrom || !hasPrevCat || cat != prevCat {
+				if sc.CatHits[cat] < 0xffff {
+					sc.CatHits[cat]++
+				}
+				if hasPrevCat {
+					if sc.Bigram[prevCat][cat] < 0xffff {
+						sc.Bigram[prevCat][cat]++
+					}
+				}
+				prevCat = cat
+				prevCatFrom = int(mFrom)
+				hasPrevCat = true
+			}
+		}
+
+		// 3. Advance active multi-step chains first (ordered descending by stepIdx)
+		for aIdx := meta.advanceStart; aIdx < meta.advanceEnd; aIdx++ {
+			adv := p.advanceTable[aIdx]
+			cid := int(adv.chainID)
+			base := int(p.chainStepBase[cid])
+			k := int(adv.stepIdx)
+			L := int(p.totalSteps[cid])
+			optMask := p.chainOptMask[cid]
+
+			// 3a. Overall progression (fenced or unfenced)
+			prevTo := sc.stepLastTo[base+k-1]
+			if prevTo >= 0 {
+				gap := mFrom - prevTo
+				if unlocated || (gap >= -1 && mTo > prevTo && (adv.maxGap <= 0 || gap <= adv.maxGap)) {
+					reachK := propagateOptionalSteps(sc.stepLastTo, base, k, L, optMask, mTo)
+					if uint8(reachK+1) > sc.maxStepReached[cid] {
+						sc.maxStepReached[cid] = uint8(reachK + 1)
+					}
+					if reachK+1 == L && mTo > sc.lastHitEnd[cid] {
+						sc.lastHitEnd[cid] = mTo
+						if sc.ChainHits[cid] < 0xffff {
+							sc.ChainHits[cid]++
+						}
+						if isFenced && sc.FencedHits[cid] < 0xffff {
+							sc.FencedHits[cid]++
+						}
+					}
+				}
+			}
+
+			// 3b. Strictly unfenced progression
+			if !isFenced {
+				prevUTo := sc.stepUnfencedTo[base+k-1]
+				if prevUTo >= 0 {
+					gapU := mFrom - prevUTo
+					if unlocated || (gapU >= -1 && mTo > prevUTo && (adv.maxGap <= 0 || gapU <= adv.maxGap)) {
+						origStart := sc.stepUnfStart[base+k-1]
+						if origStart < 0 {
+							origStart = mFrom
+						}
+						reachUK := propagateOptionalStepsWithStart(sc.stepUnfencedTo, sc.stepUnfStart, base, k, L, optMask, mTo, origStart)
+						if uint8(reachUK+1) >= sc.maxUnfencedStep[cid] {
+							if uint8(reachUK+1) > sc.maxUnfencedStep[cid] || sc.UnfencedSpanFrom[cid] < 0 {
+								sc.UnfencedSpanFrom[cid] = origStart
+								sc.UnfencedSpanTo[cid] = mTo
+							}
+							sc.maxUnfencedStep[cid] = uint8(reachUK + 1)
+						}
+						if reachUK+1 == L && mTo > sc.lastUnfencedEnd[cid] {
+							sc.lastUnfencedEnd[cid] = mTo
+							sc.UnfencedSpanFrom[cid] = origStart
+							sc.UnfencedSpanTo[cid] = mTo
+							if sc.UnfencedHits[cid] < 0xffff {
+								sc.UnfencedHits[cid]++
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// 4. Shared first-entry triggers (step 0)
+		for eIdx := meta.entryStart; eIdx < meta.entryEnd; eIdx++ {
+			cid := int(p.entryTable[eIdx].chainID)
+			base := int(p.chainStepBase[cid])
+			L := int(p.totalSteps[cid])
+			optMask := p.chainOptMask[cid]
+
+			reach0 := propagateOptionalSteps(sc.stepLastTo, base, 0, L, optMask, mTo)
+			if uint8(reach0+1) > sc.maxStepReached[cid] {
+				sc.maxStepReached[cid] = uint8(reach0 + 1)
+			}
+			if reach0+1 == L && mTo > sc.lastHitEnd[cid] {
+				sc.lastHitEnd[cid] = mTo
+				if sc.ChainHits[cid] < 0xffff {
+					sc.ChainHits[cid]++
+				}
+				if isFenced && sc.FencedHits[cid] < 0xffff {
+					sc.FencedHits[cid]++
+				}
+			}
+
+			if !isFenced {
+				reachU0 := propagateOptionalStepsWithStart(sc.stepUnfencedTo, sc.stepUnfStart, base, 0, L, optMask, mTo, mFrom)
+				if uint8(reachU0+1) > sc.maxUnfencedStep[cid] {
+					sc.maxUnfencedStep[cid] = uint8(reachU0 + 1)
+					sc.UnfencedSpanFrom[cid] = mFrom
+					sc.UnfencedSpanTo[cid] = mTo
+				}
+				if reachU0+1 == L && mTo > sc.lastUnfencedEnd[cid] {
+					sc.lastUnfencedEnd[cid] = mTo
+					sc.UnfencedSpanFrom[cid] = mFrom
+					sc.UnfencedSpanTo[cid] = mTo
+					if sc.UnfencedHits[cid] < 0xffff {
+						sc.UnfencedHits[cid]++
+					}
+				}
+			}
+		}
+	}
+
+	// Materialize normalized [0, 1] ChainDepth and UnfencedDepth
+	for cid := 0; cid < p.numChains; cid++ {
+		inv := p.invTotalSteps[cid]
+		if ms := sc.maxStepReached[cid]; ms > 0 {
+			sc.ChainDepth[cid] = float32(ms) * inv
+		}
+		if mu := sc.maxUnfencedStep[cid]; mu > 0 {
+			sc.UnfencedDepth[cid] = float32(mu) * inv
+		}
+	}
+
+	return ctx, nil
+}
+
+// propagateOptionalSteps records mTo at step k and epsilon-propagates across any immediately
+// following optional steps k+1, k+2, ..., returning the highest step index reached.
+func propagateOptionalSteps(buf []int32, base, k, L int, optMask uint32, mTo int32) int {
+	if mTo > buf[base+k] {
+		buf[base+k] = mTo
+	}
+	cur := k
+	for cur+1 < L && (optMask&(1<<uint(cur+1))) != 0 {
+		cur++
+		if mTo > buf[base+cur] {
+			buf[base+cur] = mTo
+		}
+	}
+	return cur
+}
+
+func propagateOptionalStepsWithStart(buf, starts []int32, base, k, L int, optMask uint32, mTo, startFrom int32) int {
+	if mTo >= buf[base+k] {
+		buf[base+k] = mTo
+		starts[base+k] = startFrom
+	}
+	cur := k
+	for cur+1 < L && (optMask&(1<<uint(cur+1))) != 0 {
+		cur++
+		if mTo >= buf[base+cur] {
+			buf[base+cur] = mTo
+			starts[base+cur] = startFrom
+		}
+	}
+	return cur
+}
+
+func matchLess(a, b minirehs.Match, metas []patternMeta) bool {
+	// Place located matches in ascending From order; unlocated (-1) matches go last
+	if (a.From < 0) != (b.From < 0) {
+		return a.From >= 0
+	}
+	if a.From != b.From {
+		return a.From < b.From
+	}
+	// At identical start offset, process context gate triggers first so opening fences
+	// activate before tokens starting at the same position.
+	ag := int(a.ID) < len(metas) && metas[a.ID].gOp != gateNone
+	bg := int(b.ID) < len(metas) && metas[b.ID].gOp != gateNone
+	if ag != bg {
+		return ag
+	}
+	if a.To != b.To {
+		return a.To < b.To
+	}
+	return a.ID < b.ID
+}
+
+// sortMatchesInPlace performs zero-allocation in-place sorting (insertion sort for <=32 hits,
+// heapsort for larger slices so even 10,000+ hits in a big chunk stay O(N log N) and 0-alloc).
+func sortMatchesInPlace(hits []minirehs.Match, metas []patternMeta) {
+	n := len(hits)
+	if n <= 32 {
+		for i := 1; i < n; i++ {
+			cur := hits[i]
+			j := i - 1
+			for j >= 0 && matchLess(cur, hits[j], metas) {
+				hits[j+1] = hits[j]
+				j--
+			}
+			hits[j+1] = cur
+		}
+		return
+	}
+	// In-place 0-alloc heapsort for large hit buffers
+	siftDown := func(lo, hi int) {
+		root := lo
+		for {
+			child := 2*root + 1
+			if child >= hi {
+				return
+			}
+			if child+1 < hi && matchLess(hits[child], hits[child+1], metas) {
+				child++
+			}
+			if !matchLess(hits[root], hits[child], metas) {
+				return
+			}
+			hits[root], hits[child] = hits[child], hits[root]
+			root = child
+		}
+	}
+	for start := (n - 2) / 2; start >= 0; start-- {
+		siftDown(start, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		hits[0], hits[end] = hits[end], hits[0]
+		siftDown(0, end)
+	}
+}
