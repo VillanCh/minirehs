@@ -25,6 +25,7 @@ int32_t mrehs_pf_teddy_m(const mrehs_pf *pf);
 int32_t mrehs_pf_indexed_confirm(const mrehs_pf *pf);
 
 #include "native/teddy.c"
+// Fat-Teddy 16-bucket + prefix3 NEON/SSSE3 sliding kernel
 */
 import "C"
 

@@ -41,7 +41,8 @@
 #define MREHS_ARM64 1
 #endif
 
-#define TEDDY_BUCKETS 8 /* 1 字节位图 = 8 个桶 */
+#define TEDDY_PLANES 2  /* 2 个 8-bit 桶平面 = 16 个桶: 仅占 12 个 NEON/XMM 寄存器, 零栈溢出! */
+#define TEDDY_BUCKETS (TEDDY_PLANES * 8)
 #define TEDDY_MAXM 4    /* 指纹最大长度 */
 #define TEDDY_PREFIX2_WORDS 1024 /* 65536 个双字节前缀的精确位图 (8 KiB) */
 
@@ -61,8 +62,8 @@ typedef struct mrehs_pf {
     /* ---- Teddy ---- */
     int32_t   useTeddy;       /* 1 表示扫描走 Teddy, 否则走 AC */
     int32_t   teddyM;         /* 指纹长度 1..4 */
-    uint8_t   tLo[TEDDY_MAXM][16]; /* tLo[m][nibble] = 第 m 指纹字节低半字节命中的桶位图 */
-    uint8_t   tHi[TEDDY_MAXM][16];
+    uint8_t   tLo[TEDDY_PLANES][TEDDY_MAXM][16]; /* tLo[pl][m][nibble] = 平面 pl 第 m 指纹字节低半字节桶位图 */
+    uint8_t   tHi[TEDDY_PLANES][TEDDY_MAXM][16];
     /*
      * nibble 指纹允许假阳。低熵输入 (如连续 'a') 可能让每个 lane 都进入
      * teddy_confirm，即使没有任何字面量以 "aa" 开头。这个精确双字节前缀位图
@@ -70,6 +71,7 @@ typedef struct mrehs_pf {
      * 命中的前两个字节必在位图中，过滤不会产生假阴。
      */
     uint64_t  prefix2[TEDDY_PREFIX2_WORDS];
+    uint64_t  prefix3[TEDDY_PREFIX2_WORDS];
     uint8_t  *litBytes;       /* 拼接的字面量字节 (已小写) */
     int32_t  *litOff;         /* numLit+1 偏移; 第 j 条 = litBytes[litOff[j]..litOff[j+1]) */
     int32_t   bkOff[TEDDY_BUCKETS + 1]; /* 桶 -> bkLit 区间 */
@@ -204,26 +206,37 @@ static void build_teddy(mrehs_pf *pf, const uint8_t *litFlat, const int32_t *lit
     memset(pf->tLo, 0, sizeof(pf->tLo));
     memset(pf->tHi, 0, sizeof(pf->tHi));
     memset(pf->prefix2, 0, sizeof(pf->prefix2));
+    memset(pf->prefix3, 0, sizeof(pf->prefix3));
 
-    /* 桶计数 -> 偏移 (bucket = j % 8). */
+    /* Prefix-affine bucket assignment: co-locates shared 2-byte prefixes in one bucket
+     * instead of scattering them across all 8 nibble bitmaps via j % 8. */
     int32_t cnt[TEDDY_BUCKETS] = {0};
-    for (int32_t j = 0; j < numLit; j++) cnt[j % TEDDY_BUCKETS]++;
+    for (int32_t j = 0; j < numLit; j++) {
+        const uint8_t *p = pf->litBytes + litOff[j];
+        int b = (int)((((uint32_t)p[0] * 31u) ^ ((uint32_t)p[1] * 17u)) & (uint32_t)(TEDDY_BUCKETS - 1));
+        cnt[b]++;
+    }
     pf->bkOff[0] = 0;
     for (int b = 0; b < TEDDY_BUCKETS; b++) pf->bkOff[b + 1] = pf->bkOff[b] + cnt[b];
     int32_t fill[TEDDY_BUCKETS];
     for (int b = 0; b < TEDDY_BUCKETS; b++) fill[b] = pf->bkOff[b];
 
     for (int32_t j = 0; j < numLit; j++) {
-        int b = (int)(j % TEDDY_BUCKETS);
-        pf->bkLit[fill[b]++] = j;
         const uint8_t *p = pf->litBytes + litOff[j];
+        int b = (int)((((uint32_t)p[0] * 31u) ^ ((uint32_t)p[1] * 17u)) & (uint32_t)(TEDDY_BUCKETS - 1));
+        pf->bkLit[fill[b]++] = j;
         uint16_t prefix = (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
         pf->prefix2[prefix >> 6] |= (uint64_t)1u << (prefix & 63);
-        uint8_t bit = (uint8_t)(1u << b);
+        if (M >= 3) {
+            uint16_t h3 = (uint16_t)((((uint32_t)p[0] * 131u + (uint32_t)p[1]) * 131u + (uint32_t)p[2]) & 0xffffu);
+            pf->prefix3[h3 >> 6] |= (uint64_t)1u << (h3 & 63);
+        }
+        int pl = b >> 3;
+        uint8_t bit = (uint8_t)(1u << (b & 7));
         for (int m = 0; m < M; m++) {
             uint8_t by = p[m];
-            pf->tLo[m][by & 0xf] |= bit;
-            pf->tHi[m][(by >> 4) & 0xf] |= bit;
+            pf->tLo[pl][m][by & 0xf] |= bit;
+            pf->tHi[pl][m][(by >> 4) & 0xf] |= bit;
         }
     }
     pf->useTeddy = 1;
@@ -293,16 +306,23 @@ void mrehs_pf_free(mrehs_pf *pf) {
     free(pf);
 }
 
-/* confirm: 在位置 pos 对 bucketmap 中每个桶的字面量做 ASCII 无关大小写精确比较, 命中写入 (end,litID).
+/* confirm: 在位置 pos 对 bucketmap (32-bit, 4 planes) 中每个桶的字面量做 ASCII 无关大小写精确比较.
  * 返回新的 total (可能 > cap, 表示截断). */
 static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, size_t len,
-                                    size_t pos, uint8_t bucketmap,
+                                    size_t pos, uint32_t bucketmap,
                                     int32_t *out, int32_t cap, int32_t total) {
     uint8_t prefix0 = ascii_lower_byte(data[pos]);
     uint8_t prefix1 = ascii_lower_byte(data[pos + 1]);
     uint16_t prefix = (uint16_t)(((uint16_t)prefix0 << 8) | prefix1);
     if ((pf->prefix2[prefix >> 6] & ((uint64_t)1u << (prefix & 63))) == 0) {
         return total;
+    }
+    if (pf->teddyM >= 3) {
+        uint8_t prefix2b = ascii_lower_byte(data[pos + 2]);
+        uint16_t h3 = (uint16_t)((((uint32_t)prefix0 * 131u + (uint32_t)prefix1) * 131u + (uint32_t)prefix2b) & 0xffffu);
+        if ((pf->prefix3[h3 >> 6] & ((uint64_t)1u << (h3 & 63))) == 0) {
+            return total;
+        }
     }
     if (pf->confirmHeads) {
         uint64_t hash = 14695981039346656037ull;
@@ -327,14 +347,16 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
         return total;
     }
     while (bucketmap) {
-        int b = __builtin_ctz((unsigned)bucketmap);
-        bucketmap &= (uint8_t)(bucketmap - 1);
+        int b = __builtin_ctz(bucketmap);
+        bucketmap &= (bucketmap - 1u);
         int32_t s = pf->bkOff[b], e = pf->bkOff[b + 1];
         for (int32_t jj = s; jj < e; jj++) {
             int32_t j = pf->bkLit[jj];
             int32_t off = pf->litOff[j];
+            const uint8_t *lp = pf->litBytes + off;
+            if (lp[0] != prefix0 || lp[1] != prefix1) continue;
             int32_t l = pf->litOff[j + 1] - off;
-            if (pos + (size_t)l <= len && ascii_equal_lower(data + pos, pf->litBytes + off, (size_t)l)) {
+            if (pos + (size_t)l <= len && ascii_equal_lower(data + pos + 2, lp + 2, (size_t)(l - 2))) {
                 if (total < cap) {
                     out[total * 2] = (int32_t)(pos + (size_t)l); /* end (exclusive) */
                     out[total * 2 + 1] = j;                      /* litID == 字面量下标 */
@@ -346,19 +368,26 @@ static inline int32_t teddy_confirm(const mrehs_pf *pf, const uint8_t *data, siz
     return total;
 }
 
-/* Teddy 标量孪生: 逐起始位置查表取桶位图, 非零则确认. 全平台正确, 亦作 SIMD 差分参照. */
+static inline uint32_t teddy_scalar_mask_at(const mrehs_pf *pf, const uint8_t *data, size_t pos, int M) {
+    uint8_t b0 = 0xff, b1 = 0xff;
+    for (int m = 0; m < M; m++) {
+        uint8_t by = ascii_lower_byte(data[pos + (size_t)m]);
+        uint8_t lo = by & 0xf, hi = (by >> 4) & 0xf;
+        b0 &= (uint8_t)(pf->tLo[0][m][lo] & pf->tHi[0][m][hi]);
+        b1 &= (uint8_t)(pf->tLo[1][m][lo] & pf->tHi[1][m][hi]);
+        if ((b0 | b1) == 0) return 0;
+    }
+    return (uint32_t)b0 | ((uint32_t)b1 << 8);
+}
+
+/* Teddy 标量孪生: 逐起始位置查表取 16-桶位图, 非零则确认. 全平台正确, 亦作 SIMD 差分参照. */
 static int32_t teddy_scan_scalar(const mrehs_pf *pf, const uint8_t *data, size_t len,
                                  int32_t *out, int32_t cap) {
     int M = pf->teddyM;
     int32_t total = 0;
     if (len < (size_t)M) return 0;
     for (size_t pos = 0; pos + (size_t)M <= len; pos++) {
-        uint8_t bm = 0xff;
-        for (int m = 0; m < M; m++) {
-            uint8_t by = ascii_lower_byte(data[pos + (size_t)m]);
-            bm &= (uint8_t)(pf->tLo[m][by & 0xf] & pf->tHi[m][(by >> 4) & 0xf]);
-            if (bm == 0) break;
-        }
+        uint32_t bm = teddy_scalar_mask_at(pf, data, pos, M);
         if (bm) total = teddy_confirm(pf, data, len, pos, bm, out, cap, total);
     }
     return total;
@@ -371,45 +400,44 @@ static int32_t teddy_scan_ssse3(const mrehs_pf *pf, const uint8_t *data, size_t 
     int M = pf->teddyM;
     int32_t total = 0;
     if (len < (size_t)M) return 0;
-    __m128i loV[TEDDY_MAXM], hiV[TEDDY_MAXM];
-    for (int m = 0; m < M; m++) {
-        loV[m] = _mm_loadu_si128((const __m128i *)pf->tLo[m]);
-        hiV[m] = _mm_loadu_si128((const __m128i *)pf->tHi[m]);
+    __m128i loV[TEDDY_PLANES][TEDDY_MAXM], hiV[TEDDY_PLANES][TEDDY_MAXM];
+    for (int pl = 0; pl < TEDDY_PLANES; pl++) {
+        for (int m = 0; m < M; m++) {
+            loV[pl][m] = _mm_loadu_si128((const __m128i *)pf->tLo[pl][m]);
+            hiV[pl][m] = _mm_loadu_si128((const __m128i *)pf->tHi[pl][m]);
+        }
     }
     __m128i lowNib = _mm_set1_epi8(0x0f);
     __m128i zero = _mm_setzero_si128();
     __m128i ones = _mm_set1_epi8((char)0xff);
 
     size_t i = 0;
-    /* 重叠非对齐读: 处理起始位置 i..i+15, 需读到 data[i+15+(M-1)]. */
     while (i + 16 + (size_t)(M - 1) <= len) {
-        __m128i cand = ones;
+        __m128i c0 = ones, c1 = ones;
         for (int m = 0; m < M; m++) {
             __m128i v = ascii_lower_ssse3(_mm_loadu_si128((const __m128i *)(data + i + (size_t)m)));
             __m128i lo = _mm_and_si128(v, lowNib);
             __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), lowNib);
-            __m128i rl = _mm_shuffle_epi8(loV[m], lo);
-            __m128i rh = _mm_shuffle_epi8(hiV[m], hi);
-            cand = _mm_and_si128(cand, _mm_and_si128(rl, rh));
+            c0 = _mm_and_si128(c0, _mm_and_si128(_mm_shuffle_epi8(loV[0][m], lo), _mm_shuffle_epi8(hiV[0][m], hi)));
+            c1 = _mm_and_si128(c1, _mm_and_si128(_mm_shuffle_epi8(loV[1][m], lo), _mm_shuffle_epi8(hiV[1][m], hi)));
         }
-        __m128i eqz = _mm_cmpeq_epi8(cand, zero);
-        int mask = _mm_movemask_epi8(eqz); /* bit=1 => 该 lane 为 0 (无候选) */
-        if (mask != 0xffff) {
-            uint8_t buf[16];
-            _mm_storeu_si128((__m128i *)buf, cand);
-            for (int k = 0; k < 16; k++) {
-                if (buf[k]) total = teddy_confirm(pf, data, len, i + (size_t)k, buf[k], out, cap, total);
+        __m128i any = _mm_or_si128(c0, c1);
+        int active = (~_mm_movemask_epi8(_mm_cmpeq_epi8(any, zero))) & 0xffff;
+        if (active) {
+            uint8_t b0[16], b1[16];
+            _mm_storeu_si128((__m128i *)b0, c0);
+            _mm_storeu_si128((__m128i *)b1, c1);
+            while (active) {
+                int k = __builtin_ctz((unsigned)active);
+                active &= active - 1;
+                uint32_t bm = (uint32_t)b0[k] | ((uint32_t)b1[k] << 8);
+                total = teddy_confirm(pf, data, len, i + (size_t)k, bm, out, cap, total);
             }
         }
         i += 16;
     }
     for (; i + (size_t)M <= len; i++) {
-        uint8_t bm = 0xff;
-        for (int m = 0; m < M; m++) {
-            uint8_t by = ascii_lower_byte(data[i + (size_t)m]);
-            bm &= (uint8_t)(pf->tLo[m][by & 0xf] & pf->tHi[m][(by >> 4) & 0xf]);
-            if (bm == 0) break;
-        }
+        uint32_t bm = teddy_scalar_mask_at(pf, data, i, M);
         if (bm) total = teddy_confirm(pf, data, len, i, bm, out, cap, total);
     }
     return total;
@@ -422,40 +450,82 @@ static int32_t teddy_scan_neon(const mrehs_pf *pf, const uint8_t *data, size_t l
     int M = pf->teddyM;
     int32_t total = 0;
     if (len < (size_t)M) return 0;
-    uint8x16_t loV[TEDDY_MAXM], hiV[TEDDY_MAXM];
-    for (int m = 0; m < M; m++) {
-        loV[m] = vld1q_u8(pf->tLo[m]);
-        hiV[m] = vld1q_u8(pf->tHi[m]);
+    uint8x16_t loV[TEDDY_PLANES][TEDDY_MAXM], hiV[TEDDY_PLANES][TEDDY_MAXM];
+    for (int pl = 0; pl < TEDDY_PLANES; pl++) {
+        for (int m = 0; m < M; m++) {
+            loV[pl][m] = vld1q_u8(pf->tLo[pl][m]);
+            hiV[pl][m] = vld1q_u8(pf->tHi[pl][m]);
+        }
     }
     uint8x16_t lowNib = vdupq_n_u8(0x0f);
 
     size_t i = 0;
-    while (i + 16 + (size_t)(M - 1) <= len) {
-        uint8x16_t cand = vdupq_n_u8(0xff);
-        for (int m = 0; m < M; m++) {
-            uint8x16_t v = ascii_lower_neon(vld1q_u8(data + i + (size_t)m));
-            uint8x16_t lo = vandq_u8(v, lowNib);
-            uint8x16_t hi = vandq_u8(vshrq_n_u8(v, 4), lowNib);
-            uint8x16_t rl = vqtbl1q_u8(loV[m], lo);
-            uint8x16_t rh = vqtbl1q_u8(hiV[m], hi);
-            cand = vandq_u8(cand, vandq_u8(rl, rh));
-        }
-        if (vmaxvq_u8(cand) != 0) {
-            uint8_t buf[16];
-            vst1q_u8(buf, cand);
-            for (int k = 0; k < 16; k++) {
-                if (buf[k]) total = teddy_confirm(pf, data, len, i + (size_t)k, buf[k], out, cap, total);
+    if (i + 32 <= len) {
+        /* Sliding-window register load: 1 load + 1 lowercase + 1 nibble split per 16 bytes! */
+        uint8x16_t curV = ascii_lower_neon(vld1q_u8(data));
+        uint8x16_t curLo = vandq_u8(curV, lowNib);
+        uint8x16_t curHi = vandq_u8(vshrq_n_u8(curV, 4), lowNib);
+        while (i + 32 <= len) {
+            uint8x16_t nxtV = ascii_lower_neon(vld1q_u8(data + i + 16));
+            uint8x16_t nxtLo = vandq_u8(nxtV, lowNib);
+            uint8x16_t nxtHi = vandq_u8(vshrq_n_u8(nxtV, 4), lowNib);
+
+            uint8x16_t c0 = vandq_u8(vqtbl1q_u8(loV[0][0], curLo), vqtbl1q_u8(hiV[0][0], curHi));
+            uint8x16_t c1 = vandq_u8(vqtbl1q_u8(loV[1][0], curLo), vqtbl1q_u8(hiV[1][0], curHi));
+
+            uint8x16_t lo1 = vextq_u8(curLo, nxtLo, 1);
+            uint8x16_t hi1 = vextq_u8(curHi, nxtHi, 1);
+            c0 = vandq_u8(c0, vandq_u8(vqtbl1q_u8(loV[0][1], lo1), vqtbl1q_u8(hiV[0][1], hi1)));
+            c1 = vandq_u8(c1, vandq_u8(vqtbl1q_u8(loV[1][1], lo1), vqtbl1q_u8(hiV[1][1], hi1)));
+
+            if (M >= 3) {
+                uint8x16_t lo2 = vextq_u8(curLo, nxtLo, 2);
+                uint8x16_t hi2 = vextq_u8(curHi, nxtHi, 2);
+                c0 = vandq_u8(c0, vandq_u8(vqtbl1q_u8(loV[0][2], lo2), vqtbl1q_u8(hiV[0][2], hi2)));
+                c1 = vandq_u8(c1, vandq_u8(vqtbl1q_u8(loV[1][2], lo2), vqtbl1q_u8(hiV[1][2], hi2)));
             }
+            if (M >= 4) {
+                uint8x16_t lo3 = vextq_u8(curLo, nxtLo, 3);
+                uint8x16_t hi3 = vextq_u8(curHi, nxtHi, 3);
+                c0 = vandq_u8(c0, vandq_u8(vqtbl1q_u8(loV[0][3], lo3), vqtbl1q_u8(hiV[0][3], hi3)));
+                c1 = vandq_u8(c1, vandq_u8(vqtbl1q_u8(loV[1][3], lo3), vqtbl1q_u8(hiV[1][3], hi3)));
+            }
+
+            uint8x16_t any = vorrq_u8(c0, c1);
+            if (vmaxvq_u8(any) != 0) {
+                uint64x2_t a64 = vreinterpretq_u64_u8(any);
+                uint64_t loAny = vgetq_lane_u64(a64, 0);
+                if (loAny) {
+                    uint64_t p0 = vgetq_lane_u64(vreinterpretq_u64_u8(c0), 0);
+                    uint64_t p1 = vgetq_lane_u64(vreinterpretq_u64_u8(c1), 0);
+                    while (loAny) {
+                        int shift = __builtin_ctzll(loAny) & ~7;
+                        uint32_t bm = (uint32_t)((p0 >> shift) & 0xffu) |
+                                      ((uint32_t)((p1 >> shift) & 0xffu) << 8);
+                        total = teddy_confirm(pf, data, len, i + (size_t)(shift >> 3), bm, out, cap, total);
+                        loAny &= ~((uint64_t)0xffu << shift);
+                    }
+                }
+                uint64_t hiAny = vgetq_lane_u64(a64, 1);
+                if (hiAny) {
+                    uint64_t p0 = vgetq_lane_u64(vreinterpretq_u64_u8(c0), 1);
+                    uint64_t p1 = vgetq_lane_u64(vreinterpretq_u64_u8(c1), 1);
+                    while (hiAny) {
+                        int shift = __builtin_ctzll(hiAny) & ~7;
+                        uint32_t bm = (uint32_t)((p0 >> shift) & 0xffu) |
+                                      ((uint32_t)((p1 >> shift) & 0xffu) << 8);
+                        total = teddy_confirm(pf, data, len, i + 8u + (size_t)(shift >> 3), bm, out, cap, total);
+                        hiAny &= ~((uint64_t)0xffu << shift);
+                    }
+                }
+            }
+            curLo = nxtLo;
+            curHi = nxtHi;
+            i += 16;
         }
-        i += 16;
     }
     for (; i + (size_t)M <= len; i++) {
-        uint8_t bm = 0xff;
-        for (int m = 0; m < M; m++) {
-            uint8_t by = ascii_lower_byte(data[i + (size_t)m]);
-            bm &= (uint8_t)(pf->tLo[m][by & 0xf] & pf->tHi[m][(by >> 4) & 0xf]);
-            if (bm == 0) break;
-        }
+        uint32_t bm = teddy_scalar_mask_at(pf, data, i, M);
         if (bm) total = teddy_confirm(pf, data, len, i, bm, out, cap, total);
     }
     return total;

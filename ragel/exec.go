@@ -84,8 +84,7 @@ func (sc *Scratch) Close() error {
 	return nil
 }
 
-func (sc *Scratch) reset(nc, ns int) {
-	sc.hitBuf = sc.hitBuf[:0]
+func (sc *Scratch) resetStateOnly(nc, ns int) {
 	for i := 0; i < ns; i++ {
 		sc.stepLastTo[i] = -1
 		sc.stepUnfencedTo[i] = -1
@@ -109,10 +108,59 @@ func (sc *Scratch) reset(nc, ns int) {
 	sc.TotalFenceToggles = 0
 }
 
+func (sc *Scratch) reset(nc, ns int) {
+	sc.hitBuf = sc.hitBuf[:0]
+	sc.resetStateOnly(nc, ns)
+}
+
 // Scan scans data starting with an empty ContextFlag (0) and populates sc.
 func (p *Program) Scan(data []byte, sc *Scratch) error {
 	_, err := p.ScanWithContext(data, 0, sc)
 	return err
+}
+
+// ScanAllMatches runs the underlying SIMD/MVS database ONCE across an entire multi-segment
+// document buffer, returning all raw matches sorted in canonical progression order (zero allocs).
+// Callers can then slice matches per segment and evaluate each non-empty segment via EvalSegmentMatches.
+func (p *Program) ScanAllMatches(data []byte, sc *Scratch) ([]minirehs.Match, error) {
+	if p == nil || p.db == nil {
+		return nil, errors.New("ragel.ScanAllMatches: nil Program")
+	}
+	if sc == nil {
+		return nil, errors.New("ragel.ScanAllMatches: nil Scratch")
+	}
+	sc.hitBuf = sc.hitBuf[:0]
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if err := p.db.Scan(data, sc.rehsScratch, sc.onMatch); err != nil {
+		return nil, err
+	}
+	hits := sc.hitBuf
+	if len(hits) <= 1 {
+		return hits, nil
+	}
+	needSort := false
+	for i := 1; i < len(hits); i++ {
+		if matchLess(hits[i], hits[i-1], p.patMeta) {
+			needSort = true
+			break
+		}
+	}
+	if needSort {
+		sortMatchesInPlace(hits, p.patMeta)
+	}
+	return hits, nil
+}
+
+// EvalSegmentMatches evaluates pre-collected document matches belonging to segment [segStart, segEnd)
+// with segment-relative span coordinates, resetting sc state and returning the updated ContextFlag.
+func (p *Program) EvalSegmentMatches(segHits []minirehs.Match, segStart, segEnd int, initCtx ContextFlag, sc *Scratch) ContextFlag {
+	sc.resetStateOnly(p.numChains, p.totalStepSlots)
+	if len(segHits) == 0 {
+		return initCtx
+	}
+	return p.evalSortedHits(segHits, int32(segStart), int32(segEnd-segStart), initCtx, sc)
 }
 
 // ScanWithContext scans data in a single pass, carrying initCtx into the state machine
@@ -128,34 +176,18 @@ func (p *Program) ScanWithContext(data []byte, initCtx ContextFlag, sc *Scratch)
 	if len(data) == 0 {
 		return initCtx, nil
 	}
-
-	if err := p.db.Scan(data, sc.rehsScratch, sc.onMatch); err != nil {
+	hits, err := p.ScanAllMatches(data, sc)
+	if err != nil || len(hits) == 0 {
 		return initCtx, err
 	}
+	return p.evalSortedHits(hits, 0, int32(len(data)), initCtx, sc), nil
+}
 
-	hits := sc.hitBuf
-	if len(hits) == 0 {
-		return initCtx, nil
-	}
-
-	// Verify monotonic (From asc, To asc, gateFirst, ID asc) ordering in O(N);
-	// if multi-bucket Teddy or composite engines emitted out-of-order matches, sort in-place (0 allocs).
-	needSort := false
-	for i := 1; i < len(hits); i++ {
-		if matchLess(hits[i], hits[i-1], p.patMeta) {
-			needSort = true
-			break
-		}
-	}
-	if needSort {
-		sortMatchesInPlace(hits, p.patMeta)
-	}
-
+func (p *Program) evalSortedHits(hits []minirehs.Match, baseOffset, dataLen int32, initCtx ContextFlag, sc *Scratch) ContextFlag {
 	ctx := initCtx
 	hasPrevCat := false
 	var prevCat CategoryID
 	prevCatFrom := -1
-	dataLen := int32(len(data))
 
 	for i := 0; i < len(hits); i++ {
 		m := hits[i]
@@ -165,13 +197,20 @@ func (p *Program) ScanWithContext(data []byte, initCtx ContextFlag, sc *Scratch)
 		}
 		meta := p.patMeta[pid]
 
-		// Handle unlocated PCRE2-only existence fallback matches (From < 0)
-		mFrom := int32(m.From)
-		mTo := int32(m.To)
-		unlocated := mFrom < 0
+		// Handle unlocated PCRE2-only existence fallback matches (From < 0) and convert to segment-relative coordinates
+		mFrom := int32(m.From) - baseOffset
+		mTo := int32(m.To) - baseOffset
+		unlocated := m.From < 0
 		if unlocated {
 			mFrom = 0
 			mTo = dataLen
+		} else {
+			if mFrom < 0 {
+				mFrom = 0
+			}
+			if mTo > dataLen {
+				mTo = dataLen
+			}
 		}
 
 		// 1. Inline Ragel ContextFlag Gate transitions
@@ -331,7 +370,7 @@ func (p *Program) ScanWithContext(data []byte, initCtx ContextFlag, sc *Scratch)
 		}
 	}
 
-	return ctx, nil
+	return ctx
 }
 
 // propagateOptionalSteps records mTo at step k and epsilon-propagates across any immediately
