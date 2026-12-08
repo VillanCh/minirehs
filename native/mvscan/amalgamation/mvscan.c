@@ -931,7 +931,7 @@ static inline uint8_t mvs_boundary_conds(int32_t before, int32_t after) {
 
 /* mvscan_compute_boundaries: 复刻 Go computeBoundaries. 产出 bound[0..len] (len+1 字节).
  * buf 由调用方提供 (容量 >= len+1). ASCII 快路径 (c<0x80 直接字节判定, 省 DecodeRune). */
-void mvscan_compute_boundaries(const uint8_t *data, size_t len, uint8_t *buf) {
+static void mvscan_compute_boundaries(const uint8_t *data, size_t len, uint8_t *buf) {
     int prevWord = 0;       /* isWordRune(prev); prev==-1 => false */
     int prevIsNewline = 0;  /* prev == '\n' */
     int prevIsStart = 1;    /* prev < 0 (文本始) */
@@ -1935,7 +1935,7 @@ static void free_unit(mvs_nfa *u) {
 
 /* db 头布局 (LE): magic[4]="MVS1", u32 version, u32 npat, i32 mergedUnit, u32 nUnits;
  *   i32[npat] slotUnit; u32[nUnits] unitOff; u32[nUnits] unitLen; units... */
-mvscan_db *mvscan_db_open(const uint8_t *blob, size_t len) {
+MVSCAN_API mvscan_db *mvscan_db_open(const uint8_t *blob, size_t len) {
     if (!blob || len < 20) return NULL;
     if (blob[0] != 'M' || blob[1] != 'V' || blob[2] != 'S' || blob[3] != '1') return NULL;
     uint32_t version = le_u32(blob + 4);
@@ -1981,7 +1981,7 @@ mvscan_db *mvscan_db_open(const uint8_t *blob, size_t len) {
     return db;
 }
 
-void mvscan_db_close(mvscan_db *db) {
+MVSCAN_API void mvscan_db_close(mvscan_db *db) {
     if (!db) return;
     if (db->units) {
         for (int i = 0; i < db->nUnits; i++) free_unit(&db->units[i]);
@@ -1991,13 +1991,13 @@ void mvscan_db_close(mvscan_db *db) {
     free(db);
 }
 
-int32_t mvscan_db_npat(const mvscan_db *db) { return db ? db->npat : 0; }
+MVSCAN_API int32_t mvscan_db_npat(const mvscan_db *db) { return db ? db->npat : 0; }
 
-int mvscan_db_has_merged(const mvscan_db *db) {
+MVSCAN_API int mvscan_db_has_merged(const mvscan_db *db) {
     return (db && db->mergedUnit >= 0 && db->mergedUnit < db->nUnits) ? 1 : 0;
 }
 
-int mvscan_db_nfa_exists(const mvscan_db *db, int32_t idx,
+MVSCAN_API int mvscan_db_nfa_exists(const mvscan_db *db, int32_t idx,
                          const uint8_t *data, size_t len) {
     if (!db || idx < 0 || idx >= db->npat) return -1;
     int32_t u = db->slotUnit[idx];
@@ -2005,7 +2005,7 @@ int mvscan_db_nfa_exists(const mvscan_db *db, int32_t idx,
     return nfa_run(&db->units[u], data, len, 0, NULL, 0, NULL, 0, NULL);
 }
 
-int32_t mvscan_db_nfa_find_all_1(const mvscan_db *db, int32_t idx,
+MVSCAN_API int32_t mvscan_db_nfa_find_all_1(const mvscan_db *db, int32_t idx,
                                   const uint8_t *data, size_t len,
                                   int32_t *out, int32_t capPairs) {
     if (!db || !data || idx < 0 || idx >= db->npat || capPairs < 0) return -1;
@@ -2030,7 +2030,7 @@ int32_t mvscan_db_nfa_find_all_1(const mvscan_db *db, int32_t idx,
     return total;
 }
 
-int32_t mvscan_db_nfa_find_all(const mvscan_db *db, int32_t idx,
+MVSCAN_API int32_t mvscan_db_nfa_find_all(const mvscan_db *db, int32_t idx,
                                 const uint8_t *data, size_t len,
                                 int32_t *out, int32_t capPairs) {
     if (!db || !data || idx < 0 || idx >= db->npat || capPairs < 0) return -1;
@@ -2062,7 +2062,7 @@ int32_t mvscan_db_nfa_find_all(const mvscan_db *db, int32_t idx,
     return total;
 }
 
-void mvscan_db_nfa_exists_many(const mvscan_db *db,
+MVSCAN_API void mvscan_db_nfa_exists_many(const mvscan_db *db,
                                const uint8_t *data, size_t len,
                                const int32_t *idxs, int32_t nidx,
                                uint8_t *out) {
@@ -2082,7 +2082,7 @@ void mvscan_db_nfa_exists_many(const mvscan_db *db,
     }
 }
 
-int32_t mvscan_db_merged_scan(const mvscan_db *db,
+MVSCAN_API int32_t mvscan_db_merged_scan(const mvscan_db *db,
                               const uint8_t *data, size_t len,
                               uint8_t *seen, int32_t seenLen,
                               int32_t *out, int32_t cap) {
@@ -2111,7 +2111,7 @@ int32_t mvscan_db_merged_scan(const mvscan_db *db,
 
 /* mvscan_db_merged_scan_batch: 批量扫描多条记录, 每条记录独立.
  * 对每条记录跑 merged NFA (重置 prev=0), 把 (recIdx, memberIdx) 写入 out. */
-int32_t mvscan_db_merged_scan_batch(const mvscan_db *db,
+MVSCAN_API int32_t mvscan_db_merged_scan_batch(const mvscan_db *db,
                                     const uint8_t *data, size_t totalLen,
                                     const int32_t *recOff, int32_t nrec,
                                     int32_t *out, int32_t capPairs) {
@@ -2194,7 +2194,7 @@ int32_t mvscan_db_merged_scan_batch(const mvscan_db *db,
 }
 
 /* 强制标量孪生入口: 供差分测试对照默认 (SIMD) 分发, 二者命中必逐位一致. */
-int mvscan_db_nfa_exists_scalar(const mvscan_db *db, int32_t idx,
+MVSCAN_API int mvscan_db_nfa_exists_scalar(const mvscan_db *db, int32_t idx,
                                 const uint8_t *data, size_t len) {
     if (!db || idx < 0 || idx >= db->npat) return -1;
     int32_t u = db->slotUnit[idx];
@@ -2204,7 +2204,7 @@ int mvscan_db_nfa_exists_scalar(const mvscan_db *db, int32_t idx,
 
 /* 锚定式存在性: 仅在 spans 注入区间内注入 first (对应 Go existsInAnchored).
  * spans 以平行数组 lo[0..nspan) / hi[0..nspan) 传入, 避免 Go 侧 C 结构体分配. */
-int mvscan_db_nfa_exists_anchored(const mvscan_db *db, int32_t idx,
+MVSCAN_API int mvscan_db_nfa_exists_anchored(const mvscan_db *db, int32_t idx,
                                    const uint8_t *data, size_t len,
                                    const int32_t *lo, const int32_t *hi, int32_t nspan) {
     if (!db || idx < 0 || idx >= db->npat) return -1;
@@ -2215,7 +2215,7 @@ int mvscan_db_nfa_exists_anchored(const mvscan_db *db, int32_t idx,
 }
 
 /* 锚定式存在性 (强制标量孪生, 供差分测试). */
-int mvscan_db_nfa_exists_anchored_scalar(const mvscan_db *db, int32_t idx,
+MVSCAN_API int mvscan_db_nfa_exists_anchored_scalar(const mvscan_db *db, int32_t idx,
                                           const uint8_t *data, size_t len,
                                           const int32_t *lo, const int32_t *hi, int32_t nspan) {
     if (!db || idx < 0 || idx >= db->npat) return -1;
@@ -2226,7 +2226,7 @@ int mvscan_db_nfa_exists_anchored_scalar(const mvscan_db *db, int32_t idx,
 }
 
 /* 批量锚定式存在性: 一次 cgo 对多条 pattern 各自做锚定式扫描, 摊薄跨界开销. */
-void mvscan_db_nfa_exists_anchored_many(const mvscan_db *db,
+MVSCAN_API void mvscan_db_nfa_exists_anchored_many(const mvscan_db *db,
                                          const uint8_t *data, size_t len,
                                          const int32_t *idxs, int32_t npat,
                                          const int32_t *patSpanOff,
@@ -2265,7 +2265,7 @@ void mvscan_db_nfa_exists_anchored_many(const mvscan_db *db,
     }
 }
 
-int32_t mvscan_db_merged_scan_scalar(const mvscan_db *db,
+MVSCAN_API int32_t mvscan_db_merged_scan_scalar(const mvscan_db *db,
                                      const uint8_t *data, size_t len,
                                      uint8_t *seen, int32_t seenLen,
                                      int32_t *out, int32_t cap) {
@@ -2278,7 +2278,7 @@ int32_t mvscan_db_merged_scan_scalar(const mvscan_db *db,
 }
 
 /* 可观测: 报告是否编入 SIMD 档 (1) 还是纯标量 (0). */
-int mvscan_simd_enabled(void) {
+MVSCAN_API int mvscan_simd_enabled(void) {
 #if defined(MVS_SSE2) || defined(MVS_NEON)
     return 1;
 #else
@@ -2290,7 +2290,7 @@ int mvscan_simd_enabled(void) {
  * 消除第二次数据遍历 (merged + assert 各扫一遍 -> 合并为一次).
  * 对每个字节: 先推进 merged NFA 状态, 再推进每个 assert NFA 状态.
  * assert NFA 的边界条件与 rune 解码融合在线产出，避免预算边界 + NFA 的双趟扫描. */
-int32_t mvscan_db_combined_scan(const mvscan_db *db,
+MVSCAN_API int32_t mvscan_db_combined_scan(const mvscan_db *db,
                                 const uint8_t *data, size_t len,
                                 uint8_t *mergedSeen, int32_t mergedSeenLen,
                                 int32_t *mergedOut, int32_t mergedCap,
@@ -2531,7 +2531,7 @@ int32_t mvscan_db_combined_scan(const mvscan_db *db,
 
 /* 单趟推进多条 always-on assert NFA. 常见的单字 LimEx 单元共享 rune 解码与
  * 边界计算；其余形态走单条正确性回退，不让快路径收窄公共 API 语义. */
-void mvscan_db_nfa_exists_assert_online_many(const mvscan_db *db,
+MVSCAN_API void mvscan_db_nfa_exists_assert_online_many(const mvscan_db *db,
                                              const uint8_t *data, size_t len,
                                              const int32_t *idxs, int32_t nidx,
                                              uint8_t *out) {
@@ -2664,7 +2664,7 @@ void mvscan_db_nfa_exists_assert_online_many(const mvscan_db *db,
 /* mvscan_db_dfa_scan_batch: 在单次调用中对多个 DFA 模式扫描同一段 data.
  * 对每个 idx 逐个跑 dfa_run, 把命中的 idx 写入 out. 返回命中数.
  * 非 ASCII 输入时 DFA 回退 NFA (逐个 idx). 一次 cgo 调用完成所有 DFA 模式. */
-int32_t mvscan_db_dfa_scan_batch(const mvscan_db *db,
+MVSCAN_API int32_t mvscan_db_dfa_scan_batch(const mvscan_db *db,
                                  const uint8_t *data, size_t len,
                                  const int32_t *idxs, int32_t nidx,
                                  int32_t *out, int32_t cap) {
@@ -2693,7 +2693,7 @@ int32_t mvscan_db_dfa_scan_batch(const mvscan_db *db,
 
 /* mvscan_db_nfa_exists_assert_self: 自包含断言扫描 — 内部预算边界, 不需外部 bound 参数.
  * 省去 Go 侧 sharedBound 一次 cgo 调用 (每报文省 1 次跨界). */
-int mvscan_db_nfa_exists_assert_self(const mvscan_db *db, int32_t idx,
+MVSCAN_API int mvscan_db_nfa_exists_assert_self(const mvscan_db *db, int32_t idx,
                                      const uint8_t *data, size_t len,
                                      uint8_t *boundBuf) {
     if (!db || idx < 0 || idx >= db->npat) return -1;
@@ -2712,7 +2712,7 @@ int mvscan_db_nfa_exists_assert_self(const mvscan_db *db, int32_t idx,
     return nfa_run_assert_mw(a, data, len, boundBuf);
 }
 
-int mvscan_db_nfa_exists_assert_online(const mvscan_db *db, int32_t idx,
+MVSCAN_API int mvscan_db_nfa_exists_assert_online(const mvscan_db *db, int32_t idx,
                                        const uint8_t *data, size_t len) {
     if (!db || idx < 0 || idx >= db->npat || !data || len == 0) return -1;
     int32_t u = db->slotUnit[idx];
@@ -2727,14 +2727,14 @@ int mvscan_db_nfa_exists_assert_online(const mvscan_db *db, int32_t idx,
  * ==================================================================== */
 
 /* mvscan_compute_boundaries: 公共入口, 复刻 Go computeBoundaries. */
-void mvscan_compute_boundaries_pub(const uint8_t *data, size_t len, uint8_t *buf) {
+MVSCAN_API void mvscan_compute_boundaries_pub(const uint8_t *data, size_t len, uint8_t *buf) {
     mvscan_compute_boundaries(data, len, buf);
 }
 
 /* mvscan_db_nfa_exists_assert: 断言 NFA 单字存在性扫描 (含 guard 门控).
  * bound 由调用方预算 (mvscan_compute_boundaries_pub). 仅用于 hasAssert 且 nword==1 的 NFA.
  * 返回 1 命中 / 0 不命中 / -1 无 NFA 或非断言 NFA. */
-int mvscan_db_nfa_exists_assert(const mvscan_db *db, int32_t idx,
+MVSCAN_API int mvscan_db_nfa_exists_assert(const mvscan_db *db, int32_t idx,
                                 const uint8_t *data, size_t len,
                                 const uint8_t *bound) {
     if (!db || idx < 0 || idx >= db->npat) return -1;
@@ -2750,7 +2750,7 @@ int mvscan_db_nfa_exists_assert(const mvscan_db *db, int32_t idx,
 /* mvscan_db_nfa_exists_assert_many: 一次 cgo 对多条断言 always-on NFA 各自做断言存在性,
  * 内部预算边界 (每报文一次), 摊薄 "每 pattern 一次 cgo" 的跨界开销.
  * boundBuf 由调用方提供 (容量 >= len+1). 仅用于 hasAssert 且 nword==1 的 NFA. */
-void mvscan_db_nfa_exists_assert_many(const mvscan_db *db,
+MVSCAN_API void mvscan_db_nfa_exists_assert_many(const mvscan_db *db,
                                       const uint8_t *data, size_t len,
                                       const int32_t *idxs, int32_t nidx,
                                       uint8_t *boundBuf,
