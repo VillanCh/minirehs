@@ -3,8 +3,9 @@
 package minirehs
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/native/mvscan -O3 -std=c99 -Wall
+#cgo CFLAGS: -I${SRCDIR}/native/mvscan -O3 -std=c99 -Wall -Wno-unused-function
 
+#define MVSCAN_API static
 #include "mvscan.h"
 // 默认编入 native/mvscan 多文件源; 当 minirehs_mvs_amalg 构建标签存在时 (经
 // mvs_cgo_amalg.go 注入 -DMVS_USE_AMALGAMATION), 改编入单文件 amalgamation 产物, 从而用

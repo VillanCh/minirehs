@@ -3,26 +3,28 @@
 package minirehs
 
 /*
-#cgo CFLAGS: -O3 -std=gnu11 -Wall
+#cgo CFLAGS: -O3 -std=gnu11 -Wall -Wno-unused-function
 
 #include <stdint.h>
 #include <stddef.h>
 
+#define MREHS_API static
+
 typedef struct mrehs_pf mrehs_pf;
-mrehs_pf *mrehs_pf_new_teddy(int32_t numLit, const uint8_t *litFlat,
+MREHS_API mrehs_pf *mrehs_pf_new_teddy(int32_t numLit, const uint8_t *litFlat,
                              const int32_t *litOff, int32_t indexed);
-mrehs_pf *mrehs_pf_new(const int32_t *next, int32_t numStates,
+MREHS_API mrehs_pf *mrehs_pf_new(const int32_t *next, int32_t numStates,
                        const int32_t *outOff, const int32_t *outFlat,
                        int32_t outFlatLen, int32_t numLit,
                        const uint8_t *litFlat, const int32_t *litOff);
-void mrehs_pf_free(mrehs_pf *pf);
-int32_t mrehs_pf_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
+MREHS_API void mrehs_pf_free(mrehs_pf *pf);
+MREHS_API int32_t mrehs_pf_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
                       int32_t *outPairs, int32_t capPairs);
-int32_t mrehs_pf_scan_scalar(const mrehs_pf *pf, const uint8_t *data, size_t len,
+MREHS_API int32_t mrehs_pf_scan_scalar(const mrehs_pf *pf, const uint8_t *data, size_t len,
                              int32_t *outPairs, int32_t capPairs);
-int32_t mrehs_pf_use_teddy(const mrehs_pf *pf);
-int32_t mrehs_pf_teddy_m(const mrehs_pf *pf);
-int32_t mrehs_pf_indexed_confirm(const mrehs_pf *pf);
+MREHS_API int32_t mrehs_pf_use_teddy(const mrehs_pf *pf);
+MREHS_API int32_t mrehs_pf_teddy_m(const mrehs_pf *pf);
+MREHS_API int32_t mrehs_pf_indexed_confirm(const mrehs_pf *pf);
 
 #include "native/teddy.c"
 // Fat-Teddy 16-bucket + prefix3 NEON/SSSE3 sliding kernel

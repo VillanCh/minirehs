@@ -1,3 +1,7 @@
+#ifndef MREHS_API
+#define MREHS_API
+#endif
+
 /*
  * teddy.c - minirehs 自带的 SIMD 多字面量预过滤内核 (零外部依赖).
  *
@@ -245,7 +249,7 @@ static void build_teddy(mrehs_pf *pf, const uint8_t *litFlat, const int32_t *lit
 /* Teddy does not consult an AC table, including in its scalar CPU fallback.
  * Build it directly from literals instead of constructing and copying a dense
  * 256-way DFA which will never be scanned. NULL asks Go to use the AC fallback. */
-mrehs_pf *mrehs_pf_new_teddy(int32_t numLit, const uint8_t *litFlat,
+MREHS_API mrehs_pf *mrehs_pf_new_teddy(int32_t numLit, const uint8_t *litFlat,
                             const int32_t *litOff, int32_t indexed) {
     if (numLit <= 0 || !litFlat || !litOff) return NULL;
     mrehs_pf *pf = (mrehs_pf *)calloc(1, sizeof(mrehs_pf));
@@ -258,7 +262,7 @@ mrehs_pf *mrehs_pf_new_teddy(int32_t numLit, const uint8_t *litFlat,
     return pf;
 }
 
-mrehs_pf *mrehs_pf_new(const int32_t *next, int32_t numStates,
+MREHS_API mrehs_pf *mrehs_pf_new(const int32_t *next, int32_t numStates,
                        const int32_t *outOff, const int32_t *outFlat,
                        int32_t outFlatLen, int32_t numLit,
                        const uint8_t *litFlat, const int32_t *litOff) {
@@ -292,7 +296,7 @@ mrehs_pf *mrehs_pf_new(const int32_t *next, int32_t numStates,
     return pf;
 }
 
-void mrehs_pf_free(mrehs_pf *pf) {
+MREHS_API void mrehs_pf_free(mrehs_pf *pf) {
     if (!pf) return;
     free(pf->next);
     free(pf->outOff);
@@ -655,7 +659,7 @@ static int32_t ac_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
  * 扫描 data, 把每个字面量命中作为 (end, litID) 对写入 outPairs (容量 capPairs 对).
  * 返回命中总对数 (可能 > capPairs, 表示截断, 调用方扩容重扫). Teddy 适用则走 Teddy, 否则 AC.
  */
-int32_t mrehs_pf_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
+MREHS_API int32_t mrehs_pf_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
                       int32_t *outPairs, int32_t capPairs) {
     if (pf->useTeddy) {
         return teddy_scan(pf, data, len, outPairs, capPairs);
@@ -664,7 +668,7 @@ int32_t mrehs_pf_scan(const mrehs_pf *pf, const uint8_t *data, size_t len,
 }
 
 /* 强制走标量孪生 (Teddy 标量 / AC). 供差分测试对照 SIMD 分发结果, 二者命中集合必须逐项一致. */
-int32_t mrehs_pf_scan_scalar(const mrehs_pf *pf, const uint8_t *data, size_t len,
+MREHS_API int32_t mrehs_pf_scan_scalar(const mrehs_pf *pf, const uint8_t *data, size_t len,
                              int32_t *outPairs, int32_t capPairs) {
     if (pf->useTeddy) {
         return teddy_scan_scalar(pf, data, len, outPairs, capPairs);
@@ -673,6 +677,6 @@ int32_t mrehs_pf_scan_scalar(const mrehs_pf *pf, const uint8_t *data, size_t len
 }
 
 /* 可观测: 报告是否启用 Teddy 及指纹长度 (供测试/日志). */
-int32_t mrehs_pf_use_teddy(const mrehs_pf *pf) { return pf->useTeddy; }
-int32_t mrehs_pf_teddy_m(const mrehs_pf *pf) { return pf->teddyM; }
-int32_t mrehs_pf_indexed_confirm(const mrehs_pf *pf) { return pf->confirmHeads != NULL; }
+MREHS_API int32_t mrehs_pf_use_teddy(const mrehs_pf *pf) { return pf->useTeddy; }
+MREHS_API int32_t mrehs_pf_teddy_m(const mrehs_pf *pf) { return pf->teddyM; }
+MREHS_API int32_t mrehs_pf_indexed_confirm(const mrehs_pf *pf) { return pf->confirmHeads != NULL; }
