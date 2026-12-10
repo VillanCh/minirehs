@@ -7,6 +7,7 @@ import (
 	"regexp/syntax"
 	"sort"
 	"strings"
+	"unsafe"
 
 	"github.com/yaklang/minirehs"
 )
@@ -47,12 +48,33 @@ type compiledStep struct {
 // a single minirehs.Database and flat pointer-free CSR transition tables.
 type Program struct {
 	db            minirehs.Database
+	info          minirehs.DatabaseInfo
+	cProg         unsafe.Pointer
+	machines      []compiledMachine
+	maxGlushkov   int
+	numFlags      int
+	numSlots      int
+	numRegs       int
 	numPatterns   int
 	numChains     int
 	chainNames    []string
 	chainGroups   []CategoryID
 	totalSteps    []uint8
 	invTotalSteps []float32
+	modules       []string
+
+	numParallelDFAs    int
+	dfaAutoStartMask   uint64
+	standaloneAutoMask uint64
+	prodDFAs           []compiledProductDFA
+	standaloneDFAs     []compiledParallelDFA
+	dfaToStandalone    [MaxParallelDFAs]int8
+	prodOfDFA          [MaxParallelDFAs]int8
+	prodSlotOfDFA      [MaxParallelDFAs]int8
+
+	numSubMachines   int
+	subAutoStartMask uint64
+	subFactories     []func() TrackState
 
 	// Flat CSR layout for active per-chain step tracking in Scratch:
 	// step slot for (chain m, step k) is at chainStepBase[m] + uint32(k).
@@ -71,6 +93,27 @@ func (p *Program) NumPatterns() int { return p.numPatterns }
 
 // NumChains returns the number of registered operator rule chains.
 func (p *Program) NumChains() int { return p.numChains }
+
+// NumFlags returns the number of registered FlagIDs.
+func (p *Program) NumFlags() int { return p.numFlags }
+
+// NumSlots returns the number of registered SlotIDs.
+func (p *Program) NumSlots() int { return p.numSlots }
+
+// NumRegs returns the number of registered RegIDs.
+func (p *Program) NumRegs() int { return p.numRegs }
+
+// NumParallelDFAs returns the number of registered ParallelDFAs.
+func (p *Program) NumParallelDFAs() int { return p.numParallelDFAs }
+
+// NumProductDFAs returns the number of merged Product DFAs compiled into Program.
+func (p *Program) NumProductDFAs() int { return len(p.prodDFAs) }
+
+// NumSubMachines returns the number of registered TrackState sub-machines.
+func (p *Program) NumSubMachines() int { return p.numSubMachines }
+
+// Modules returns the ordered list of module names merged into this Program.
+func (p *Program) Modules() []string { return append([]string(nil), p.modules...) }
 
 // ChainName returns the human-readable name of ChainID.
 func (p *Program) ChainName(id ChainID) string {
@@ -99,13 +142,14 @@ func (p *Program) TotalSteps(id ChainID) int {
 // Info returns the underlying minirehs.DatabaseInfo (SIMD status, backend tier, literal stats).
 func (p *Program) Info() minirehs.DatabaseInfo {
 	if p.db == nil {
-		return minirehs.DatabaseInfo{}
+		return p.info
 	}
 	return p.db.Info()
 }
 
-// Close releases the underlying native minirehs.Database resources.
+// Close releases the underlying native minirehs.Database and C99 fast-kernel resources.
 func (p *Program) Close() error {
+	p.freeC99Fast()
 	if p.db != nil {
 		return p.db.Close()
 	}
@@ -149,141 +193,14 @@ func (cs *compilerState) intern(expr string, flags minirehs.Flag, cat int, gOp g
 }
 
 // Compile executes the 3-pass compiler:
-//   - Pass 1: Cross-chain atomic operator canonicalization, prefix factoring, & hash-consing interning
+//   - Pass 1: Cross-chain & cross-machine atomic operator canonicalization, prefix factoring, & hash-consing interning
 //   - Pass 2: Local step-free sub-graph regex fusion (Gap <= MaxLocalFusionGap)
-//   - Pass 3: Shared-first-entry flat CSR progression automaton + minirehs.Database compilation
+//   - Pass 3: Alphabet-compressed Aho-Corasick DFA, byte-level Glushkov NFAs, and flat CSR transition tables
 func (b *Builder) Compile(opts ...minirehs.Option) (*Program, error) {
-	if len(b.chains) == 0 && len(b.gates) == 0 {
-		return nil, errors.New("ragel.Compile: builder has no chains or gates")
+	if len(b.chains) == 0 && len(b.gates) == 0 && !b.hasMachineRules() {
+		return nil, errors.New("ragel.Compile: builder has no chains, gates, or machine rules")
 	}
-	cs := &compilerState{
-		internMap: make(map[patternKey]minirehs.PatternID, 128),
-	}
-
-	// Compile context gate triggers into the same shared pattern pool
-	for _, g := range b.gates {
-		pids, err := cs.compileTriggerSet(g.expr, -1, g.op, g.flag)
-		if err != nil {
-			return nil, fmt.Errorf("ragel.Compile gate(flag=0x%x): %w", g.flag, err)
-		}
-		if len(pids) == 0 {
-			return nil, fmt.Errorf("ragel.Compile gate(flag=0x%x): produced 0 patterns", g.flag)
-		}
-	}
-
-	numChains := len(b.chains)
-	allSteps := make([][]compiledStep, numChains)
-	chainNames := make([]string, numChains)
-	chainGroups := make([]CategoryID, numChains)
-	totalSteps := make([]uint8, numChains)
-	invTotalSteps := make([]float32, numChains)
-	chainStepBase := make([]uint32, numChains)
-	chainOptMask := make([]uint32, numChains)
-	totalSlots := 0
-
-	for ci, ch := range b.chains {
-		chainNames[ci] = ch.name
-		chainGroups[ci] = ch.group
-		steps, err := cs.expandChainSteps(ch.steps)
-		if err != nil {
-			return nil, fmt.Errorf("ragel.Compile chain %q: %w", ch.name, err)
-		}
-		if len(steps) == 0 {
-			return nil, fmt.Errorf("ragel.Compile chain %q has 0 executable steps", ch.name)
-		}
-		if len(steps) > 31 {
-			return nil, fmt.Errorf("ragel.Compile chain %q exceeds 31 steps (%d)", ch.name, len(steps))
-		}
-		allSteps[ci] = steps
-		L := len(steps)
-		totalSteps[ci] = uint8(L)
-		invTotalSteps[ci] = 1.0 / float32(L)
-		chainStepBase[ci] = uint32(totalSlots)
-		totalSlots += L
-
-		var optMask uint32
-		for si, st := range steps {
-			if st.optional {
-				optMask |= 1 << uint(si)
-			}
-		}
-		chainOptMask[ci] = optMask
-	}
-
-	// Pass 3: Build flat CSR entryTable (step 0) and advanceTable (steps 1..L-1) per PatternID
-	numPats := len(cs.patterns)
-	perPatEntries := make([][]entryEdge, numPats)
-	perPatAdvances := make([][]advanceEdge, numPats)
-
-	for ci, steps := range allSteps {
-		cid := ChainID(ci)
-		// Step 0 triggers (plus if step 0..k-1 are optional, step k can also act as an initial entry!)
-		for si := 0; si < len(steps); si++ {
-			if si == 0 {
-				for _, pid := range steps[0].pids {
-					perPatEntries[pid] = appendUniqueEntry(perPatEntries[pid], entryEdge{chainID: cid})
-				}
-			} else {
-				for _, pid := range steps[si].pids {
-					perPatAdvances[pid] = append(perPatAdvances[pid], advanceEdge{
-						chainID: cid,
-						stepIdx: uint8(si),
-						maxGap:  steps[si].maxGap,
-					})
-				}
-			}
-		}
-	}
-
-	var entryTable []entryEdge
-	var advanceTable []advanceEdge
-	for pid := 0; pid < numPats; pid++ {
-		ents := perPatEntries[pid]
-		advs := perPatAdvances[pid]
-		// Sort advance edges by descending stepIdx so a single token match advances
-		// deeper active prefixes before shallower prefixes of the same chain!
-		sort.Slice(advs, func(i, j int) bool {
-			if advs[i].chainID != advs[j].chainID {
-				return advs[i].chainID < advs[j].chainID
-			}
-			return advs[i].stepIdx > advs[j].stepIdx
-		})
-		cs.metas[pid].entryStart = uint32(len(entryTable))
-		entryTable = append(entryTable, ents...)
-		cs.metas[pid].entryEnd = uint32(len(entryTable))
-
-		cs.metas[pid].advanceStart = uint32(len(advanceTable))
-		advanceTable = append(advanceTable, advs...)
-		cs.metas[pid].advanceEnd = uint32(len(advanceTable))
-	}
-
-	// Compile unified minirehs.Database: default to BackendMVS (C99 Glushkov + Teddy SIMD, 0-alloc scan)
-	// and always force WithReportLocation(true) so [From, To) byte spans are reported.
-	compileOpts := make([]minirehs.Option, 0, len(opts)+2)
-	compileOpts = append(compileOpts, minirehs.WithBackend(minirehs.BackendMVS))
-	compileOpts = append(compileOpts, opts...)
-	compileOpts = append(compileOpts, minirehs.WithReportLocation(true))
-
-	db, err := minirehs.Compile(cs.patterns, compileOpts...)
-	if err != nil {
-		return nil, err
-	}
-
-	return &Program{
-		db:             db,
-		numPatterns:    numPats,
-		numChains:      numChains,
-		chainNames:     chainNames,
-		chainGroups:    chainGroups,
-		totalSteps:     totalSteps,
-		invTotalSteps:  invTotalSteps,
-		chainStepBase:  chainStepBase,
-		totalStepSlots: totalSlots,
-		chainOptMask:   chainOptMask,
-		patMeta:        cs.metas,
-		entryTable:     entryTable,
-		advanceTable:   advanceTable,
-	}, nil
+	return b.compileStreaming(opts...)
 }
 
 func appendUniqueEntry(slice []entryEdge, edge entryEdge) []entryEdge {
@@ -437,6 +354,16 @@ func (cs *compilerState) compileTriggerSet(e Expr, inheritedCat int, gOp gateOp,
 	case *seqCombExpr:
 		// Pass 2: Local step-free sub-graph regex fusion!
 		fused, fl, fusedCat, ok := fuseSubgraphRegex(x, inheritedCat)
+		if ok && canCompileStreamingPattern(fused, fl) {
+			pid, err := cs.intern(fused, fl, fusedCat, gOp, gFlag)
+			if err != nil {
+				return nil, err
+			}
+			return []minirehs.PatternID{pid}, nil
+		}
+		if leftSeq, rightSeq, splitOK := splitSeqBranch(x); splitOK {
+			return cs.compileTriggerSet(&altCombExpr{branches: []Expr{leftSeq, rightSeq}}, inheritedCat, gOp, gFlag)
+		}
 		if !ok {
 			return nil, errors.New("ragel: unfusible Seq inside single step (wrap inner items with Step or keep Gap <= 48)")
 		}
@@ -448,6 +375,105 @@ func (cs *compilerState) compileTriggerSet(e Expr, inheritedCat int, gOp gateOp,
 	default:
 		return nil, fmt.Errorf("ragel: unsupported checkpoint expression %T", e)
 	}
+}
+
+func countSeqSplitBranches(e Expr) int {
+	switch x := e.(type) {
+	case *catWrapExpr:
+		return countSeqSplitBranches(x.inner)
+	case *stepCombExpr:
+		return countSeqSplitBranches(x.inner)
+	case *altCombExpr:
+		if len(x.branches) == 1 {
+			return countSeqSplitBranches(x.branches[0])
+		}
+		if len(x.branches) == 0 {
+			return 0
+		}
+		sum := 0
+		for _, br := range x.branches {
+			w := countSeqSplitBranches(br)
+			if w < 1 {
+				w = 1
+			}
+			sum += w
+		}
+		return sum
+	case *litAtomExpr:
+		return len(x.lits)
+	default:
+		return 0
+	}
+}
+
+func splitExprAtHalf(e Expr) (Expr, Expr, bool) {
+	switch x := e.(type) {
+	case *catWrapExpr:
+		l, r, ok := splitExprAtHalf(x.inner)
+		if !ok {
+			return nil, nil, false
+		}
+		return &catWrapExpr{cat: x.cat, inner: l}, &catWrapExpr{cat: x.cat, inner: r}, true
+	case *stepCombExpr:
+		l, r, ok := splitExprAtHalf(x.inner)
+		if !ok {
+			return nil, nil, false
+		}
+		return &stepCombExpr{inner: l}, &stepCombExpr{inner: r}, true
+	case *altCombExpr:
+		if len(x.branches) == 1 {
+			return splitExprAtHalf(x.branches[0])
+		}
+		if len(x.branches) < 2 {
+			return nil, nil, false
+		}
+		mid := len(x.branches) / 2
+		var left, right Expr
+		if mid == 1 {
+			left = x.branches[0]
+		} else {
+			left = &altCombExpr{branches: append([]Expr(nil), x.branches[:mid]...)}
+		}
+		if len(x.branches)-mid == 1 {
+			right = x.branches[mid]
+		} else {
+			right = &altCombExpr{branches: append([]Expr(nil), x.branches[mid:]...)}
+		}
+		return left, right, true
+	case *litAtomExpr:
+		if len(x.lits) < 2 {
+			return nil, nil, false
+		}
+		mid := len(x.lits) / 2
+		left := &litAtomExpr{lits: append([]string(nil), x.lits[:mid]...), caseless: x.caseless}
+		right := &litAtomExpr{lits: append([]string(nil), x.lits[mid:]...), caseless: x.caseless}
+		return left, right, true
+	default:
+		return nil, nil, false
+	}
+}
+
+func splitSeqBranch(seq *seqCombExpr) (*seqCombExpr, *seqCombExpr, bool) {
+	bestIdx := -1
+	bestCount := 1
+	for i, it := range seq.items {
+		if cnt := countSeqSplitBranches(it); cnt > bestCount {
+			bestCount = cnt
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 {
+		return nil, nil, false
+	}
+	leftItem, rightItem, ok := splitExprAtHalf(seq.items[bestIdx])
+	if !ok {
+		return nil, nil, false
+	}
+	leftItems := append([]Expr(nil), seq.items...)
+	rightItems := append([]Expr(nil), seq.items...)
+	leftItems[bestIdx] = leftItem
+	rightItems[bestIdx] = rightItem
+	return &seqCombExpr{items: leftItems}, &seqCombExpr{items: rightItems}, true
 }
 
 func canFuseSeqRegex(seq *seqCombExpr) bool {

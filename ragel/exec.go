@@ -33,16 +33,45 @@ type Scratch struct {
 	CatHits           [MaxCategories]uint16
 	Bigram            [MaxCategories][MaxCategories]uint16 // 2nd-order category transition counts
 	TotalFenceToggles uint16
+
+	// Streaming state-machine tracks, inline multi-layer decoder, and online statistical accumulators:
+	Stats           StreamStats
+	rawTrack        trackRuntime
+	decTrack        trackRuntime
+	b64Track        trackRuntime
+	normBuf         []byte
+	normRawFrom     []int32
+	normRawTo       []int32
+	b64Buf          [512]byte
+	curQuoteByte    byte
+	curBracketDepth int
+	sd              streamDecoder
+	rawSketch       sketchAccum
+	decSketch       sketchAccum
+	b64Sketch       sketchAccum
+	b64State         b64Tracker
+	actx             ActionCtx
+	rawFreq          [256]uint32
+	win24Freq        [256]uint8
+	cgo              cgoScratch
+	statsDirtyMorph  bool
+	statsDirtyRoles  bool
+	statsDirtyNorm   bool
+	statsDirtySketch bool
 }
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.
 func (p *Program) NewScratch() (*Scratch, error) {
-	if p == nil || p.db == nil {
+	if p == nil || (p.db == nil && len(p.machines) == 0) {
 		return nil, errors.New("ragel.NewScratch: nil Program")
 	}
-	rs, err := p.db.NewScratch()
-	if err != nil {
-		return nil, err
+	var rs minirehs.Scratch
+	if p.db != nil {
+		var err error
+		rs, err = p.db.NewScratch()
+		if err != nil {
+			return nil, err
+		}
 	}
 	nc := p.numChains
 	ns := p.totalStepSlots
@@ -63,7 +92,15 @@ func (p *Program) NewScratch() (*Scratch, error) {
 		FencedHits:       make([]uint16, nc),
 		UnfencedSpanFrom: make([]int32, nc),
 		UnfencedSpanTo:   make([]int32, nc),
+		normBuf:          make([]byte, DefaultMaxDecodeBytes),
+		normRawFrom:      make([]int32, DefaultMaxDecodeBytes),
+		normRawTo:        make([]int32, DefaultMaxDecodeBytes),
 	}
+	sc.rawTrack.init(nc, ns, p)
+	sc.decTrack.init(nc, ns, p)
+	sc.b64Track.init(nc, ns, p)
+	sc.sd.q1.ensure(decodeStageBufCap)
+	sc.sd.q2.ensure(decodeStageBufCap)
 	// Pre-bind method value once so p.db.Scan never escapes a per-call closure!
 	sc.onMatch = sc.collectMatch
 	return sc, nil
@@ -123,7 +160,7 @@ func (p *Program) Scan(data []byte, sc *Scratch) error {
 // document buffer, returning all raw matches sorted in canonical progression order (zero allocs).
 // Callers can then slice matches per segment and evaluate each non-empty segment via EvalSegmentMatches.
 func (p *Program) ScanAllMatches(data []byte, sc *Scratch) ([]minirehs.Match, error) {
-	if p == nil || p.db == nil {
+	if p == nil || (p.db == nil && len(p.machines) == 0) {
 		return nil, errors.New("ragel.ScanAllMatches: nil Program")
 	}
 	if sc == nil {
@@ -133,7 +170,9 @@ func (p *Program) ScanAllMatches(data []byte, sc *Scratch) ([]minirehs.Match, er
 	if len(data) == 0 {
 		return nil, nil
 	}
-	if err := p.db.Scan(data, sc.rehsScratch, sc.onMatch); err != nil {
+	if p.db == nil {
+		p.collectAllMatchesStream(data, sc)
+	} else if err := p.db.Scan(data, sc.rehsScratch, sc.onMatch); err != nil {
 		return nil, err
 	}
 	hits := sc.hitBuf
@@ -166,11 +205,14 @@ func (p *Program) EvalSegmentMatches(segHits []minirehs.Match, segStart, segEnd 
 // ScanWithContext scans data in a single pass, carrying initCtx into the state machine
 // and returning the resulting endCtx (enabling seamless ``` fence tracking across segments).
 func (p *Program) ScanWithContext(data []byte, initCtx ContextFlag, sc *Scratch) (ContextFlag, error) {
-	if p == nil || p.db == nil {
+	if p == nil || (p.db == nil && len(p.machines) == 0) {
 		return initCtx, errors.New("ragel.ScanWithContext: nil Program")
 	}
 	if sc == nil {
 		return initCtx, errors.New("ragel.ScanWithContext: nil Scratch")
+	}
+	if p.db == nil {
+		return p.ScanStream(data, initCtx, StreamOptions{}, sc)
 	}
 	sc.reset(p.numChains, p.totalStepSlots)
 	if len(data) == 0 {

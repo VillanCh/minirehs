@@ -1,0 +1,3398 @@
+package ragel
+
+import (
+	"container/list"
+	"errors"
+	"fmt"
+	"math/bits"
+	"regexp/syntax"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/yaklang/minirehs"
+)
+
+const maxGlushkovPos = 512
+
+type slotDelta struct {
+	slot  SlotID
+	delta int32
+}
+
+type guardSpec struct {
+	kind     guardKind
+	argByte  byte
+	argReg   RegID
+	argLimit int32
+	argMask  [4]uint64
+}
+
+// patBinding represents one logical trigger action bound to a physical pattern in a sub-machine.
+// Multiple bindings can attach to the same pattern (e.g. a Chain step and a Guarded Action rule)
+// so ActionCtx.Veto() suppresses only the binding that called Veto().
+type patBinding struct {
+	guards     []guardSpec
+	actions    []ActionFunc
+	flags      []FlagID
+	slots      []slotDelta
+	gOp        gateOp
+	gFlag      ContextFlag
+	primaryCat uint8 // 0 = none, else CategoryID + 1
+
+	entryStart   uint32
+	entryEnd     uint32
+	advanceStart uint32
+	advanceEnd   uint32
+}
+
+// acOutEntry describes a leaf match, a TrimSuffixFlag match, or a dormant Glushkov prefix wake-up stored in acDFA.outFlat.
+type acOutEntry struct {
+	isGlushkov    bool
+	isTrimSuffix  bool
+	caseExact     bool
+	hasPreClass   bool
+	instantAccept bool
+	hasCondAccept bool
+	canContinue   bool
+	leadZW        uint8
+	nword         uint8
+	suffixBit     uint8
+	litLen        uint16
+	targetIdx     uint16 // local pattern idx if !isGlushkov; glushkov idx if isGlushkov
+	rawBytes      []byte // non-nil iff caseExact
+	preClass      [4]uint64
+	initWords     [8]uint64
+}
+
+// acDFA is a flat, case-folded, alphabet-compressed Aho-Corasick DFA.
+// Upper bit of each transition entry (0x8000 for 16-bit, 0x80000000 for 32-bit)
+// signals that outStart[nextState] < outEnd[nextState] has at least one match/trigger.
+type acDFA struct {
+	alphaMap   [256]uint8
+	alphaShift uint8
+	numStates  int
+	use32      bool
+	trans16    []uint16
+	trans32    []uint32
+	outStart   []uint32
+	outEnd     []uint32
+	outFlat    []acOutEntry
+}
+
+type trieOutEntry struct {
+	exactTrim bool
+	exactBit  uint8
+	hasFlag   bool
+	flag      FlagID
+	fn        ActionFunc
+	litLen    uint16
+}
+
+// pureTrieDFA is a deterministic compressed anchored trie DFA (0 = root, DeadDFAState = sink).
+// Bit 31 (0x80000000) in trans marks accepting destinations; DeadDFAState (0x0000ffff) has bit 31 == 0.
+type pureTrieDFA struct {
+	enabled    bool
+	alphaMap   [256]uint8
+	alphaShift uint8
+	numStates  int
+	trans      []uint32
+	outStart   []uint32
+	outEnd     []uint32
+	outFlat    []trieOutEntry
+}
+
+type compiledDFAEffect struct {
+	op  dfaEffectOp
+	id  uint16
+	val int32
+	fn  ActionFunc
+}
+
+type dfaTransWithEff struct {
+	nextState uint16
+	effStart  uint32
+	effEnd    uint32
+}
+
+type compiledParallelDFA struct {
+	id         DFAID
+	name       string
+	autoStart  bool
+	numStates  int
+	alphaMap   [256]uint8
+	alphaShift uint8
+	trans      []uint32
+	effTable   []dfaTransWithEff
+	effects    []compiledDFAEffect
+	eofStart   []uint32
+	eofEnd     []uint32
+}
+
+type compiledProductDFA struct {
+	compIDs    []DFAID
+	numStates  int
+	deadState  uint16
+	alphaMap   [256]uint8
+	alphaShift uint8
+	trans      []uint32
+	effTable   []dfaTransWithEff
+	effects    []compiledDFAEffect
+	stateTuple []DFAState
+	eofStart   []uint32
+	eofEnd     []uint32
+	hasEOF     bool
+}
+
+type glushkovZW struct {
+	reqMask uint8
+	bits    [8]uint64
+}
+
+// glushkovProg is a compiled byte-level UTF-8 Glushkov NFA (<= 512 byte positions).
+type glushkovProg struct {
+	localPat uint16
+	npos     int
+	nword    int
+	single   bool
+	hasZW    bool
+
+	// Dense reach table indexed as reachFlat[byteVal*nword + w], or reach1[byteVal] when single==true.
+	reach1    [256]uint64
+	reachFlat []uint64
+
+	// Unconditional (hasZW == false) sets and LimEx decomposition for single-word fast path.
+	first1       uint64
+	lastAny1     uint64
+	follow1      []uint64
+	chainTarget1 uint64
+	excMask1     uint64
+	excFollow1   []uint64
+
+	first    [8]uint64
+	lastAny  [8]uint64
+	follow   [][8]uint64
+	chainTgt [8]uint64
+	excMask  [8]uint64
+	excFlw   [][8]uint64
+
+	// Optional zero-width guard transitions (only when hasZW == true).
+	condFirst  []glushkovZW
+	condFollow [][]glushkovZW
+	condAccept []glushkovZW
+
+	// Trigger wiring: if acTriggered==false, dormant starter bits in compiledMachine.starterStarters[b] wake this NFA.
+	acTriggered bool
+}
+
+type starterTrigger struct {
+	gIdx       uint16
+	initBits   [8]uint64
+	hasZW      bool
+	canAccept1 bool
+	nextValid  [4]uint64
+}
+
+type compiledMachine struct {
+	id        MachineID
+	name      string
+	onAnyByte ActionFunc
+	onEOF     ActionFunc
+
+	ac                 acDFA
+	rawSOITrie         pureTrieDFA
+	trimSOITrie        pureTrieDFA
+	solStrictTrie      pureTrieDFA
+	solIndentTrie      pureTrieDFA
+	exactFlagMap       []FlagID
+	suffixFlagMap      []FlagID
+	hasTrimSuffixes    bool
+	glushkovs          []glushkovProg
+	starterMask        [4]uint64
+	starterAccept1Mask [4]uint64
+	starterUnionNext   [256][4]uint64
+	starters           [256][]starterTrigger
+	localPatBinds      [][]patBinding       // indexed by machine-local pattern index
+	localPatGlobal     []minirehs.PatternID // maps local pat idx -> global PatternID
+}
+
+// ==================== Byte-AST -> Glushkov NFA Compiler ====================
+
+const (
+	zwBeginLine uint8 = 1 << 0
+	zwEndLine   uint8 = 1 << 1
+	zwBeginText uint8 = 1 << 2
+	zwEndText   uint8 = 1 << 3
+	zwWordBound uint8 = 1 << 4
+	zwNoWordBnd uint8 = 1 << 5
+)
+
+type gbOp uint8
+
+const (
+	gbEmpty gbOp = iota
+	gbByteClass
+	gbConcat
+	gbAlt
+	gbStar
+	gbPlus
+	gbQuest
+)
+
+type gbNode struct {
+	op   gbOp
+	zw   uint8
+	bset [4]uint64
+	pos  int
+	subs []*gbNode
+}
+
+func (n *gbNode) setByte(b byte) {
+	n.bset[b>>6] |= uint64(1) << (b & 63)
+}
+
+func (n *gbNode) setByteRange(lo, hi byte) {
+	for b := int(lo); b <= int(hi); b++ {
+		n.bset[b>>6] |= uint64(1) << (b & 63)
+	}
+}
+
+
+type byteRangeSeg struct {
+	lo, hi byte
+}
+
+type utf8Box [4]byteRangeSeg
+
+func emitUTF8Aligned(lo, hi []byte, k int, out *[][4]byteRangeSeg) {
+	// lo and hi have length k (2..4) and identical prefix on bytes where lo[idx]==hi[idx],
+	// except recursive split handles general prefixes cleanly.
+	var box [4]byteRangeSeg
+	allSamePrefix := true
+	diffIdx := k
+	for idx := 0; idx < k; idx++ {
+		if lo[idx] != hi[idx] {
+			allSamePrefix = false
+			diffIdx = idx
+			break
+		}
+		box[idx] = byteRangeSeg{lo[idx], lo[idx]}
+	}
+	if allSamePrefix {
+		*out = append(*out, box)
+		return
+	}
+	if diffIdx == k-1 {
+		box[k-1] = byteRangeSeg{lo[k-1], hi[k-1]}
+		*out = append(*out, box)
+		return
+	}
+	// If remaining tail spans full [0x80..0xBF], emit single merged box!
+	fullTailLo := true
+	fullTailHi := true
+	for idx := diffIdx + 1; idx < k; idx++ {
+		if lo[idx] != 0x80 {
+			fullTailLo = false
+		}
+		if hi[idx] != 0xBF {
+			fullTailHi = false
+		}
+	}
+	if fullTailLo && fullTailHi {
+		box[diffIdx] = byteRangeSeg{lo[diffIdx], hi[diffIdx]}
+		for idx := diffIdx + 1; idx < k; idx++ {
+			box[idx] = byteRangeSeg{0x80, 0xBF}
+		}
+		*out = append(*out, box)
+		return
+	}
+
+	// Recursively align lo -> first full boundary, middle full blocks, and hi tail!
+	// 1. Align next byte slice: take lo[diffIdx] fixed from lo[diffIdx+1..] to 0xBF..0xBF
+	var tmpHi [4]byte
+	copy(tmpHi[:], lo[:k])
+	for idx := diffIdx + 1; idx < k; idx++ {
+		tmpHi[idx] = 0xBF
+	}
+	if !fullTailLo {
+		emitUTF8Aligned(lo, tmpHi[:k], k, out)
+		loNext := byte(lo[diffIdx] + 1)
+		if loNext <= hi[diffIdx] {
+			var newLo [4]byte
+			copy(newLo[:], lo[:diffIdx])
+			newLo[diffIdx] = loNext
+			for idx := diffIdx + 1; idx < k; idx++ {
+				newLo[idx] = 0x80
+			}
+			emitUTF8Aligned(newLo[:k], hi, k, out)
+		}
+		return
+	}
+	// Here lo tail is all 0x80, so hi tail isn't all 0xBF:
+	// First emit middle [lo[diffIdx] .. hi[diffIdx]-1] if hi[diffIdx] > lo[diffIdx]
+	if hi[diffIdx] > lo[diffIdx] {
+		box[diffIdx] = byteRangeSeg{lo[diffIdx], hi[diffIdx] - 1}
+		for idx := diffIdx + 1; idx < k; idx++ {
+			box[idx] = byteRangeSeg{0x80, 0xBF}
+		}
+		*out = append(*out, box)
+	}
+	var tailLo [4]byte
+	copy(tailLo[:], hi[:diffIdx+1])
+	for idx := diffIdx + 1; idx < k; idx++ {
+		tailLo[idx] = 0x80
+	}
+	emitUTF8Aligned(tailLo[:k], hi, k, out)
+}
+
+func appendUTF8BoxesForRuneRange(lo, hi rune, asciiMask *[4]uint64, multiBoxes *[]utf8Box, multiLens *[]int) {
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > utf8.MaxRune {
+		hi = utf8.MaxRune
+	}
+	if lo > hi {
+		return
+	}
+	// 1-byte ASCII
+	if lo < 0x80 {
+		aHi := hi
+		if aHi > 0x7F {
+			aHi = 0x7F
+		}
+		for r := lo; r <= aHi; r++ {
+			b := byte(r)
+			asciiMask[b>>6] |= uint64(1) << (b & 63)
+		}
+		lo = 0x80
+	}
+	if lo > hi {
+		return
+	}
+	bounds := [][2]rune{
+		{0x80, 0x7FF},
+		{0x800, 0xD7FF},
+		// Surrogates skipped; RE2 UTF-8 doesn't decode valid UTF-8 surrogates
+		{0xE000, 0xFFFF},
+		{0x10000, 0x10FFFF},
+	}
+	var loBuf, hiBuf [4]byte
+	var rawBoxes [][4]byteRangeSeg
+	for _, bnd := range bounds {
+		sLo, sHi := lo, hi
+		if sLo < bnd[0] {
+			sLo = bnd[0]
+		}
+		if sHi > bnd[1] {
+			sHi = bnd[1]
+		}
+		if sLo > sHi {
+			continue
+		}
+		k := utf8.EncodeRune(loBuf[:], sLo)
+		_ = utf8.EncodeRune(hiBuf[:], sHi)
+		rawBoxes = rawBoxes[:0]
+		emitUTF8Aligned(loBuf[:k], hiBuf[:k], k, &rawBoxes)
+		for _, bx := range rawBoxes {
+			*multiBoxes = append(*multiBoxes, utf8Box(bx))
+			*multiLens = append(*multiLens, k)
+		}
+	}
+}
+
+func buildCharClassGBNode(pairs []rune, fold bool) *gbNode {
+	var asciiMask [4]uint64
+	var boxes []utf8Box
+	var boxLens []int
+	for i := 0; i+1 < len(pairs); i += 2 {
+		lo, hi := pairs[i], pairs[i+1]
+		if !fold {
+			appendUTF8BoxesForRuneRange(lo, hi, &asciiMask, &boxes, &boxLens)
+			continue
+		}
+		// Fold ASCII portion fast; fold non-ASCII via unicode.SimpleFold
+		if hi <= 0x7F {
+			appendUTF8BoxesForRuneRange(lo, hi, &asciiMask, &boxes, &boxLens)
+			// Fold A-Z <-> a-z
+			for r := lo; r <= hi; r++ {
+				if r >= 'A' && r <= 'Z' {
+					b := byte(r + ('a' - 'A'))
+					asciiMask[b>>6] |= uint64(1) << (b & 63)
+				} else if r >= 'a' && r <= 'z' {
+					b := byte(r - ('a' - 'A'))
+					asciiMask[b>>6] |= uint64(1) << (b & 63)
+				}
+			}
+			continue
+		}
+		// Large Unicode class: expand range directly and fold ASCII + small ranges
+		appendUTF8BoxesForRuneRange(lo, hi, &asciiMask, &boxes, &boxLens)
+		if hi-lo <= 512 {
+			for r := lo; r <= hi; r++ {
+				for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+					appendUTF8BoxesForRuneRange(f, f, &asciiMask, &boxes, &boxLens)
+				}
+			}
+		}
+	}
+
+	var alts []*gbNode
+	if asciiMask[0]|asciiMask[1]|asciiMask[2]|asciiMask[3] != 0 {
+		alts = append(alts, &gbNode{op: gbByteClass, bset: asciiMask})
+	}
+	for idx, bx := range boxes {
+		k := boxLens[idx]
+		seq := make([]*gbNode, k)
+		for p := 0; p < k; p++ {
+			nd := &gbNode{op: gbByteClass}
+			nd.setByteRange(bx[p].lo, bx[p].hi)
+			seq[p] = nd
+		}
+		alts = append(alts, &gbNode{op: gbConcat, subs: seq})
+	}
+	if len(alts) == 0 {
+		return &gbNode{op: gbEmpty}
+	}
+	if len(alts) == 1 {
+		return alts[0]
+	}
+	return &gbNode{op: gbAlt, subs: alts}
+}
+
+func foldASCIIOrUnicodeRuneNode(r rune, fold bool) *gbNode {
+	if r <= 0x7F {
+		nd := &gbNode{op: gbByteClass}
+		b := byte(r)
+		nd.setByte(b)
+		if fold {
+			if b >= 'A' && b <= 'Z' {
+				nd.setByte(b + ('a' - 'A'))
+			} else if b >= 'a' && b <= 'z' {
+				nd.setByte(b - ('a' - 'A'))
+			}
+		}
+		return nd
+	}
+	var alts []*gbNode
+	emitRune := func(x rune) {
+		var buf [4]byte
+		k := utf8.EncodeRune(buf[:], x)
+		seq := make([]*gbNode, k)
+		for i := 0; i < k; i++ {
+			c := &gbNode{op: gbByteClass}
+			c.setByte(buf[i])
+			seq[i] = c
+		}
+		if k == 1 {
+			alts = append(alts, seq[0])
+		} else {
+			alts = append(alts, &gbNode{op: gbConcat, subs: seq})
+		}
+	}
+	emitRune(r)
+	if fold {
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			emitRune(f)
+		}
+	}
+	if len(alts) == 1 {
+		return alts[0]
+	}
+	return &gbNode{op: gbAlt, subs: alts}
+}
+
+func syntaxToGB(re *syntax.Regexp) (*gbNode, bool) {
+	if re == nil {
+		return &gbNode{op: gbEmpty}, true
+	}
+	fold := (re.Flags & syntax.FoldCase) != 0
+	switch re.Op {
+	case syntax.OpNoMatch:
+		return nil, false
+	case syntax.OpEmptyMatch:
+		return &gbNode{op: gbEmpty}, true
+	case syntax.OpLiteral:
+		if len(re.Rune) == 0 {
+			return &gbNode{op: gbEmpty}, true
+		}
+		seq := make([]*gbNode, 0, len(re.Rune))
+		for _, r := range re.Rune {
+			nd := foldASCIIOrUnicodeRuneNode(r, fold)
+			if nd.op == gbConcat {
+				seq = append(seq, nd.subs...)
+			} else {
+				seq = append(seq, nd)
+			}
+		}
+		if len(seq) == 1 {
+			return seq[0], true
+		}
+		return &gbNode{op: gbConcat, subs: seq}, true
+	case syntax.OpCharClass:
+		return buildCharClassGBNode(re.Rune, fold), true
+	case syntax.OpAnyCharNotNL:
+		return buildCharClassGBNode([]rune{0, '\n' - 1, '\n' + 1, utf8.MaxRune}, false), true
+	case syntax.OpAnyChar:
+		return buildCharClassGBNode([]rune{0, utf8.MaxRune}, false), true
+	case syntax.OpBeginLine:
+		return &gbNode{op: gbEmpty, zw: zwBeginLine}, true
+	case syntax.OpEndLine:
+		return &gbNode{op: gbEmpty, zw: zwEndLine}, true
+	case syntax.OpBeginText:
+		return &gbNode{op: gbEmpty, zw: zwBeginText}, true
+	case syntax.OpEndText:
+		return &gbNode{op: gbEmpty, zw: zwEndText}, true
+	case syntax.OpWordBoundary:
+		return &gbNode{op: gbEmpty, zw: zwWordBound}, true
+	case syntax.OpNoWordBoundary:
+		return &gbNode{op: gbEmpty, zw: zwNoWordBnd}, true
+	case syntax.OpCapture:
+		if len(re.Sub) == 0 {
+			return &gbNode{op: gbEmpty}, true
+		}
+		return syntaxToGB(re.Sub[0])
+	case syntax.OpConcat:
+		seq := make([]*gbNode, 0, len(re.Sub))
+		for _, sub := range re.Sub {
+			g, ok := syntaxToGB(sub)
+			if !ok {
+				return nil, false
+			}
+			if g.op == gbEmpty && g.zw == 0 {
+				continue
+			}
+			if g.op == gbConcat {
+				seq = append(seq, g.subs...)
+			} else {
+				seq = append(seq, g)
+			}
+		}
+		if len(seq) == 0 {
+			return &gbNode{op: gbEmpty}, true
+		}
+		if len(seq) == 1 {
+			return seq[0], true
+		}
+		return &gbNode{op: gbConcat, subs: seq}, true
+	case syntax.OpAlternate:
+		alts := make([]*gbNode, 0, len(re.Sub))
+		for _, sub := range re.Sub {
+			g, ok := syntaxToGB(sub)
+			if !ok {
+				return nil, false
+			}
+			alts = append(alts, g)
+		}
+		if len(alts) == 1 {
+			return alts[0], true
+		}
+		return &gbNode{op: gbAlt, subs: alts}, true
+	case syntax.OpStar:
+		sub, ok := syntaxToGB(re.Sub[0])
+		if !ok {
+			return nil, false
+		}
+		return &gbNode{op: gbStar, subs: []*gbNode{sub}}, true
+	case syntax.OpPlus:
+		sub, ok := syntaxToGB(re.Sub[0])
+		if !ok {
+			return nil, false
+		}
+		return &gbNode{op: gbPlus, subs: []*gbNode{sub}}, true
+	case syntax.OpQuest:
+		sub, ok := syntaxToGB(re.Sub[0])
+		if !ok {
+			return nil, false
+		}
+		return &gbNode{op: gbQuest, subs: []*gbNode{sub}}, true
+	case syntax.OpRepeat:
+		if re.Min > 128 || re.Max > 128 {
+			return nil, false
+		}
+		var parts []*gbNode
+		for k := 0; k < re.Min; k++ {
+			g, ok := syntaxToGB(re.Sub[0])
+			if !ok {
+				return nil, false
+			}
+			parts = append(parts, g)
+		}
+		if re.Max < 0 {
+			g, ok := syntaxToGB(re.Sub[0])
+			if !ok {
+				return nil, false
+			}
+			parts = append(parts, &gbNode{op: gbStar, subs: []*gbNode{g}})
+		} else {
+			for k := re.Min; k < re.Max; k++ {
+				g, ok := syntaxToGB(re.Sub[0])
+				if !ok {
+					return nil, false
+				}
+				parts = append(parts, &gbNode{op: gbQuest, subs: []*gbNode{g}})
+			}
+		}
+		if len(parts) == 0 {
+			return &gbNode{op: gbEmpty}, true
+		}
+		if len(parts) == 1 {
+			return parts[0], true
+		}
+		return &gbNode{op: gbConcat, subs: parts}, true
+	default:
+		return nil, false
+	}
+}
+
+func assignGBPositions(n *gbNode, classes *[][4]uint64, hasZW *bool) {
+	if n == nil {
+		return
+	}
+	if n.zw != 0 {
+		*hasZW = true
+	}
+	if n.op == gbByteClass {
+		n.pos = len(*classes)
+		*classes = append(*classes, n.bset)
+		return
+	}
+	for _, s := range n.subs {
+		assignGBPositions(s, classes, hasZW)
+	}
+}
+
+type glushkovEval struct {
+	nullable bool
+	first    [8]uint64
+	last     [8]uint64
+}
+
+func orBits(dst, src *[8]uint64, nw int) {
+	for w := 0; w < nw; w++ {
+		dst[w] |= src[w]
+	}
+}
+
+func computeGlushkovFast(n *gbNode, nw int, follow [][8]uint64) glushkovEval {
+	var res glushkovEval
+	switch n.op {
+	case gbEmpty:
+		res.nullable = true
+	case gbByteClass:
+		res.nullable = false
+		res.first[n.pos>>6] |= uint64(1) << (n.pos & 63)
+		res.last = res.first
+	case gbQuest:
+		sub := computeGlushkovFast(n.subs[0], nw, follow)
+		res.nullable = true
+		res.first = sub.first
+		res.last = sub.last
+	case gbStar:
+		sub := computeGlushkovFast(n.subs[0], nw, follow)
+		res.nullable = true
+		res.first = sub.first
+		res.last = sub.last
+		for w := 0; w < nw; w++ {
+			mask := sub.last[w]
+			for mask != 0 {
+				bit := bits.TrailingZeros64(mask)
+				mask &= mask - 1
+				p := w*64 + bit
+				orBits(&follow[p], &sub.first, nw)
+			}
+		}
+	case gbPlus:
+		sub := computeGlushkovFast(n.subs[0], nw, follow)
+		res.nullable = sub.nullable
+		res.first = sub.first
+		res.last = sub.last
+		for w := 0; w < nw; w++ {
+			mask := sub.last[w]
+			for mask != 0 {
+				bit := bits.TrailingZeros64(mask)
+				mask &= mask - 1
+				p := w*64 + bit
+				orBits(&follow[p], &sub.first, nw)
+			}
+		}
+	case gbAlt:
+		for _, s := range n.subs {
+			ev := computeGlushkovFast(s, nw, follow)
+			if ev.nullable {
+				res.nullable = true
+			}
+			orBits(&res.first, &ev.first, nw)
+			orBits(&res.last, &ev.last, nw)
+		}
+	case gbConcat:
+		allNull := true
+		for _, s := range n.subs {
+			ev := computeGlushkovFast(s, nw, follow)
+			if allNull {
+				orBits(&res.first, &ev.first, nw)
+			}
+			// Connect current last -> ev.first
+			for w := 0; w < nw; w++ {
+				mask := res.last[w]
+				for mask != 0 {
+					bit := bits.TrailingZeros64(mask)
+					mask &= mask - 1
+					p := w*64 + bit
+					orBits(&follow[p], &ev.first, nw)
+				}
+			}
+			if ev.nullable {
+				orBits(&res.last, &ev.last, nw)
+			} else {
+				res.last = ev.last
+				allNull = false
+			}
+		}
+		res.nullable = allNull
+	}
+	return res
+}
+
+// Guarded (zero-width assert) Glushkov computation:
+type zwBitsEntry struct {
+	req  uint8
+	bits [8]uint64
+}
+
+type glushkovZWEval struct {
+	nullSet []uint8 // slice of reqMasks that allow empty match
+	first   []zwBitsEntry
+	last    []zwBitsEntry
+}
+
+func mergeZWEntry(list []zwBitsEntry, req uint8, bits [8]uint64, nw int) []zwBitsEntry {
+	for idx := range list {
+		if list[idx].req == req {
+			orBits(&list[idx].bits, &bits, nw)
+			return list
+		}
+	}
+	var cp [8]uint64
+	copy(cp[:nw], bits[:nw])
+	return append(list, zwBitsEntry{req: req, bits: cp})
+}
+
+func mergeZWPos(list []zwBitsEntry, req uint8, pos int, nw int) []zwBitsEntry {
+	for idx := range list {
+		if list[idx].req == req {
+			list[idx].bits[pos>>6] |= uint64(1) << (pos & 63)
+			return list
+		}
+	}
+	var cp [8]uint64
+	cp[pos>>6] = uint64(1) << (pos & 63)
+	return append(list, zwBitsEntry{req: req, bits: cp})
+}
+
+func mergeZWNull(list []uint8, req uint8) []uint8 {
+	for _, r := range list {
+		if r == req {
+			return list
+		}
+	}
+	return append(list, req)
+}
+
+func computeGlushkovZW(n *gbNode, nw int, follow [][8]uint64, condFollow [][]glushkovZW) glushkovZWEval {
+	var res glushkovZWEval
+	switch n.op {
+	case gbEmpty:
+		res.nullSet = []uint8{n.zw}
+	case gbByteClass:
+		res.first = mergeZWPos(nil, 0, n.pos, nw)
+		res.last = mergeZWPos(nil, 0, n.pos, nw)
+	case gbQuest:
+		sub := computeGlushkovZW(n.subs[0], nw, follow, condFollow)
+		res.nullSet = mergeZWNull(sub.nullSet, 0)
+		res.first = sub.first
+		res.last = sub.last
+	case gbStar, gbPlus:
+		sub := computeGlushkovZW(n.subs[0], nw, follow, condFollow)
+		if n.op == gbStar {
+			res.nullSet = mergeZWNull(sub.nullSet, 0)
+		} else {
+			res.nullSet = sub.nullSet
+		}
+		res.first = sub.first
+		res.last = sub.last
+		for _, le := range sub.last {
+			for w := 0; w < nw; w++ {
+				mask := le.bits[w]
+				for mask != 0 {
+					bit := bits.TrailingZeros64(mask)
+					mask &= mask - 1
+					p := w*64 + bit
+					for _, fe := range sub.first {
+						req := le.req | fe.req
+						if req == 0 {
+							orBits(&follow[p], &fe.bits, nw)
+						} else {
+							condFollow[p] = addCondEdge(condFollow[p], req, fe.bits, nw)
+						}
+					}
+				}
+			}
+		}
+	case gbAlt:
+		for _, s := range n.subs {
+			ev := computeGlushkovZW(s, nw, follow, condFollow)
+			for _, rn := range ev.nullSet {
+				res.nullSet = mergeZWNull(res.nullSet, rn)
+			}
+			for _, fe := range ev.first {
+				res.first = mergeZWEntry(res.first, fe.req, fe.bits, nw)
+			}
+			for _, le := range ev.last {
+				res.last = mergeZWEntry(res.last, le.req, le.bits, nw)
+			}
+		}
+	case gbConcat:
+		curNull := []uint8{0}
+		for _, s := range n.subs {
+			ev := computeGlushkovZW(s, nw, follow, condFollow)
+			if len(curNull) > 0 {
+				for _, rPre := range curNull {
+					for _, fe := range ev.first {
+						res.first = mergeZWEntry(res.first, rPre|fe.req, fe.bits, nw)
+					}
+				}
+			}
+			for _, le := range res.last {
+				for w := 0; w < nw; w++ {
+					mask := le.bits[w]
+					for mask != 0 {
+						bit := bits.TrailingZeros64(mask)
+						mask &= mask - 1
+						p := w*64 + bit
+						for _, fe := range ev.first {
+							req := le.req | fe.req
+							if req == 0 {
+								orBits(&follow[p], &fe.bits, nw)
+							} else {
+								condFollow[p] = addCondEdge(condFollow[p], req, fe.bits, nw)
+							}
+						}
+					}
+				}
+			}
+			// New last: either ev.last OR (if ev nullable) res.last extended by ev.nullSet
+			var nextLast []zwBitsEntry
+			for _, le := range ev.last {
+				nextLast = mergeZWEntry(nextLast, le.req, le.bits, nw)
+			}
+			if len(ev.nullSet) > 0 {
+				for _, prevLE := range res.last {
+					for _, rSuff := range ev.nullSet {
+						nextLast = mergeZWEntry(nextLast, prevLE.req|rSuff, prevLE.bits, nw)
+					}
+				}
+			}
+			res.last = nextLast
+			// New curNull = curNull X ev.nullSet
+			var nextNull []uint8
+			for _, r1 := range curNull {
+				for _, r2 := range ev.nullSet {
+					nextNull = mergeZWNull(nextNull, r1|r2)
+				}
+			}
+			curNull = nextNull
+		}
+		res.nullSet = curNull
+	}
+	return res
+}
+
+func addCondEdge(list []glushkovZW, req uint8, bits [8]uint64, nw int) []glushkovZW {
+	for i := range list {
+		if list[i].reqMask == req {
+			orBits(&list[i].bits, &bits, nw)
+			return list
+		}
+	}
+	var e glushkovZW
+	e.reqMask = req
+	copy(e.bits[:nw], bits[:nw])
+	return append(list, e)
+}
+
+func compileGlushkovPattern(expr string, flags minirehs.Flag, localPat uint16) (glushkovProg, *gbNode, bool) {
+	var gp glushkovProg
+	pFlags := syntax.Perl
+	if flags&minirehs.FlagCaseless != 0 {
+		pFlags |= syntax.FoldCase
+	}
+	re, err := syntax.Parse(expr, pFlags)
+	if err != nil {
+		return gp, nil, false
+	}
+	re = re.Simplify()
+	root, ok := syntaxToGB(re)
+	if !ok {
+		return gp, nil, false
+	}
+	var classes [][4]uint64
+	hasZW := false
+	assignGBPositions(root, &classes, &hasZW)
+	npos := len(classes)
+	if npos == 0 || npos > maxGlushkovPos {
+		return gp, nil, false
+	}
+	nw := (npos + 63) / 64
+	gp.localPat = localPat
+	gp.npos = npos
+	gp.nword = nw
+	gp.single = nw == 1
+	gp.hasZW = hasZW
+	gp.follow = make([][8]uint64, npos)
+
+	if gp.single {
+		for b := 0; b < 256; b++ {
+			var mask uint64
+			wIdx := b >> 6
+			bit := uint64(1) << (b & 63)
+			for p := 0; p < npos; p++ {
+				if (classes[p][wIdx] & bit) != 0 {
+					mask |= uint64(1) << p
+				}
+			}
+			gp.reach1[b] = mask
+		}
+	} else {
+		gp.reachFlat = make([]uint64, 256*nw)
+		for b := 0; b < 256; b++ {
+			base := b * nw
+			wIdx := b >> 6
+			bit := uint64(1) << (b & 63)
+			for p := 0; p < npos; p++ {
+				if (classes[p][wIdx] & bit) != 0 {
+					gp.reachFlat[base+(p>>6)] |= uint64(1) << (p & 63)
+				}
+			}
+		}
+	}
+
+	if !hasZW {
+		ev := computeGlushkovFast(root, nw, gp.follow)
+		if ev.nullable {
+			return gp, nil, false // forbid nullable root regexes
+		}
+		gp.first = ev.first
+		gp.lastAny = ev.last
+	} else {
+		condFlw := make([][]glushkovZW, npos)
+		ev := computeGlushkovZW(root, nw, gp.follow, condFlw)
+		if len(ev.nullSet) > 0 {
+			return gp, nil, false
+		}
+		gp.condFollow = condFlw
+		for _, fe := range ev.first {
+			if fe.req == 0 {
+				orBits(&gp.first, &fe.bits, nw)
+			} else {
+				gp.condFirst = addCondEdge(gp.condFirst, fe.req, fe.bits, nw)
+			}
+		}
+		for _, le := range ev.last {
+			if le.req == 0 {
+				orBits(&gp.lastAny, &le.bits, nw)
+			} else {
+				gp.condAccept = addCondEdge(gp.condAccept, le.req, le.bits, nw)
+			}
+		}
+	}
+
+	// Precompute Hyperscan-style LimEx chain/exception split for O(1) bit-parallel stepping
+	if gp.single {
+		gp.first1 = gp.first[0]
+		gp.lastAny1 = gp.lastAny[0]
+		gp.follow1 = make([]uint64, npos)
+		gp.excFollow1 = make([]uint64, npos)
+		for p := 0; p < npos; p++ {
+			flw := gp.follow[p][0]
+			gp.follow1[p] = flw
+			var chainBit uint64
+			if p+1 < npos {
+				chainBit = uint64(1) << (p + 1)
+			}
+			if (flw & chainBit) != 0 {
+				gp.chainTarget1 |= chainBit
+				flw &^= chainBit
+			}
+			if flw != 0 {
+				gp.excMask1 |= uint64(1) << p
+				gp.excFollow1[p] = flw
+			}
+		}
+	} else {
+		gp.excFlw = make([][8]uint64, npos)
+		for p := 0; p < npos; p++ {
+			pw, pb := p>>6, p&63
+			for w := 0; w < nw; w++ {
+				gp.excFlw[p][w] = gp.follow[p][w]
+			}
+			if p+1 < npos {
+				nwW, nwB := (p+1)>>6, (p+1)&63
+				cb := uint64(1) << nwB
+				if (gp.excFlw[p][nwW] & cb) != 0 {
+					gp.chainTgt[nwW] |= cb
+					gp.excFlw[p][nwW] &^= cb
+				}
+			}
+			nonZero := false
+			for w := 0; w < nw; w++ {
+				if gp.excFlw[p][w] != 0 {
+					nonZero = true
+					break
+				}
+			}
+			if nonZero {
+				gp.excMask[pw] |= uint64(1) << pb
+			}
+		}
+	}
+	return gp, root, true
+}
+
+// ==================== Trigger Extraction & Exact Pure-Literal Check ====================
+
+type litCandidate struct {
+	bytes     []byte
+	caseExact bool
+}
+
+func hasASCIIAlphaBytes(b []byte) bool {
+	for _, c := range b {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+// extractPureLiterals returns pure literal byte slices if expr compiles to pure unanchored
+// string literals (a single literal or flat alternation of literals).
+// unescapeQuoteMetaLiteral decodes a single literal pattern produced by regexp.QuoteMeta
+// (including raw non-UTF-8 binary magic sequences such as "\xac\xed\x00\x05") without
+// requiring valid UTF-8 for regexp/syntax.Parse. Returns (_, false) if expr contains any
+// unescaped regex metacharacter or non-QuoteMeta escape sequence (like \s, \d, \x, \b).
+func unescapeQuoteMetaLiteral(expr string) ([]byte, bool) {
+	if len(expr) == 0 {
+		return nil, false
+	}
+	out := make([]byte, 0, len(expr))
+	for i := 0; i < len(expr); i++ {
+		c := expr[i]
+		switch c {
+		case '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+			return nil, false
+		case '\\':
+			if i+1 >= len(expr) {
+				return nil, false
+			}
+			next := expr[i+1]
+			switch next {
+			case '\\', '.', '+', '*', '?', '(', ')', '|', '[', ']', '{', '}', '^', '$':
+				out = append(out, next)
+				i++
+			default:
+				return nil, false
+			}
+		default:
+			out = append(out, c)
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	return out, true
+}
+
+func canCompileStreamingPattern(expr string, flags minirehs.Flag) bool {
+	if _, ok := extractPureLiterals(expr, flags); ok {
+		return true
+	}
+	_, _, ok := compileGlushkovPattern(expr, flags, 0)
+	return ok
+}
+
+func extractPureLiterals(expr string, flags minirehs.Flag) ([]litCandidate, bool) {
+	caseless := (flags & minirehs.FlagCaseless) != 0
+	if raw, ok := unescapeQuoteMetaLiteral(expr); ok {
+		if !caseless {
+			return []litCandidate{{bytes: raw, caseExact: hasASCIIAlphaBytes(raw)}}, true
+		}
+		if !utf8.Valid(raw) {
+			return []litCandidate{{bytes: raw, caseExact: false}}, true
+		}
+		hasUnicodeFold := false
+		for _, rn := range string(raw) {
+			if rn > 0x7F && unicode.SimpleFold(rn) != rn {
+				hasUnicodeFold = true
+				break
+			}
+		}
+		if !hasUnicodeFold {
+			return []litCandidate{{bytes: raw, caseExact: false}}, true
+		}
+	}
+	pFlags := syntax.Perl
+	if caseless {
+		pFlags |= syntax.FoldCase
+	}
+	re, err := syntax.Parse(expr, pFlags)
+	if err != nil {
+		return nil, false
+	}
+	re = re.Simplify()
+
+	const maxPureLitExpansion = 256
+	var collect func(r *syntax.Regexp) ([]litCandidate, bool)
+	collect = func(r *syntax.Regexp) ([]litCandidate, bool) {
+		switch r.Op {
+		case syntax.OpLiteral:
+			s := string(r.Rune)
+			if s == "" {
+				return nil, false
+			}
+			raw := []byte(s)
+			isFold := (r.Flags&syntax.FoldCase) != 0 || caseless
+			if isFold {
+				// If contains non-ASCII letters under FoldCase, delegate to Glushkov for exact Unicode folding
+				for _, rn := range r.Rune {
+					if rn > 0x7F && unicode.SimpleFold(rn) != rn {
+						return nil, false
+					}
+				}
+				return []litCandidate{{bytes: raw, caseExact: false}}, true
+			}
+			exact := hasASCIIAlphaBytes(raw)
+			return []litCandidate{{bytes: raw, caseExact: exact}}, true
+		case syntax.OpCharClass:
+			if len(r.Rune) == 0 || len(r.Rune)%2 != 0 {
+				return nil, false
+			}
+			isFold := (r.Flags&syntax.FoldCase) != 0 || caseless
+			var out []litCandidate
+			var seenFold map[rune]bool
+			if isFold {
+				seenFold = make(map[rune]bool, 32)
+			}
+			for j := 0; j+1 < len(r.Rune); j += 2 {
+				lo, hi := r.Rune[j], r.Rune[j+1]
+				if hi < lo {
+					continue
+				}
+				if int64(hi)-int64(lo)+1 > 64 {
+					return nil, false
+				}
+				for rn := lo; rn <= hi; rn++ {
+					if isFold {
+						if rn > 0x7F && unicode.SimpleFold(rn) != rn {
+							return nil, false
+						}
+						folded := rn
+						if folded >= 'A' && folded <= 'Z' {
+							folded += 'a' - 'A'
+						}
+						if seenFold[folded] {
+							continue
+						}
+						seenFold[folded] = true
+						raw := []byte(string(folded))
+						out = append(out, litCandidate{bytes: raw, caseExact: false})
+					} else {
+						raw := []byte(string(rn))
+						out = append(out, litCandidate{bytes: raw, caseExact: hasASCIIAlphaBytes(raw)})
+					}
+					if len(out) > 32 {
+						return nil, false
+					}
+				}
+			}
+			if len(out) == 0 {
+				return nil, false
+			}
+			return out, true
+		case syntax.OpAlternate:
+			if len(r.Sub) == 0 {
+				return nil, false
+			}
+			var out []litCandidate
+			for _, sub := range r.Sub {
+				cands, ok := collect(sub)
+				if !ok {
+					return nil, false
+				}
+				if len(out)+len(cands) > maxPureLitExpansion {
+					return nil, false
+				}
+				out = append(out, cands...)
+			}
+			return out, true
+		case syntax.OpCapture:
+			if len(r.Sub) == 1 {
+				return collect(r.Sub[0])
+			}
+		case syntax.OpConcat:
+			type partialLit struct {
+				bytes         []byte
+				hasExactAlpha bool
+				hasFoldAlpha  bool
+			}
+			cur := []partialLit{{}}
+			for _, sub := range r.Sub {
+				cands, ok := collect(sub)
+				if !ok || len(cands) == 0 || len(cur)*len(cands) > maxPureLitExpansion {
+					return nil, false
+				}
+				next := make([]partialLit, 0, len(cur)*len(cands))
+				for _, p := range cur {
+					for _, c := range cands {
+						cAlpha := hasASCIIAlphaBytes(c.bytes)
+						he := p.hasExactAlpha || (cAlpha && c.caseExact)
+						hf := p.hasFoldAlpha || (cAlpha && !c.caseExact)
+						if he && hf {
+							return nil, false
+						}
+						nb := make([]byte, len(p.bytes)+len(c.bytes))
+						copy(nb, p.bytes)
+						copy(nb[len(p.bytes):], c.bytes)
+						next = append(next, partialLit{
+							bytes:         nb,
+							hasExactAlpha: he,
+							hasFoldAlpha:  hf,
+						})
+					}
+				}
+				cur = next
+			}
+			out := make([]litCandidate, 0, len(cur))
+			for _, p := range cur {
+				if len(p.bytes) == 0 {
+					return nil, false
+				}
+				out = append(out, litCandidate{
+					bytes:     p.bytes,
+					caseExact: p.hasExactAlpha,
+				})
+			}
+			return out, len(out) > 0
+		}
+		return nil, false
+	}
+
+	cands, ok := collect(re)
+	if !ok || len(cands) == 0 {
+		return nil, false
+	}
+	return cands, true
+}
+
+type glushkovPrefTrigger struct {
+	litBytes      []byte
+	caseExact     bool
+	hasPreClass   bool
+	preClass      [4]uint64
+	initWords     [8]uint64
+	instantAccept bool
+	leadZW        uint8
+	hasCondAccept bool
+	canContinue   bool
+}
+
+// extractGlushkovPrefTriggers tries to extract >=2B literal prefixes (or 1-byte preClass + >=2B literal,
+// with optional leading zero-width assertions) covering all entry paths of root so Glushkov can sleep
+// in acDFA until triggered.
+func extractGlushkovPrefTriggers(root *gbNode, gp *glushkovProg) ([]glushkovPrefTrigger, bool) {
+	if root == nil {
+		return nil, false
+	}
+	singleByteOf := func(bset [4]uint64) (byte, bool, bool) {
+		cnt := bits.OnesCount64(bset[0]) + bits.OnesCount64(bset[1]) + bits.OnesCount64(bset[2]) + bits.OnesCount64(bset[3])
+		if cnt == 1 {
+			for w := 0; w < 4; w++ {
+				if bset[w] != 0 {
+					b := byte(w*64 + bits.TrailingZeros64(bset[w]))
+					exact := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+					return b, exact, true
+				}
+			}
+		}
+		if cnt == 2 {
+			// Check if exact ASCII case pair ('a' and 'A')
+			var bs [2]byte
+			idx := 0
+			for w := 0; w < 4; w++ {
+				m := bset[w]
+				for m != 0 {
+					bit := bits.TrailingZeros64(m)
+					m &= m - 1
+					bs[idx] = byte(w*64 + bit)
+					idx++
+				}
+			}
+			if (bs[0] >= 'A' && bs[0] <= 'Z' && bs[0]+('a'-'A') == bs[1]) ||
+				(bs[1] >= 'A' && bs[1] <= 'Z' && bs[1]+('a'-'A') == bs[0]) {
+				b := bs[0]
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				return b, false, true
+			}
+		}
+		return 0, false, false
+	}
+
+	type branchPref struct {
+		leadZW     uint8
+		hasPre     bool
+		pre        [4]uint64
+		lit        []byte
+		hasExact   bool
+		hasFolded  bool
+		stopConcat bool
+	}
+	const maxBranches = 256
+	var extract func(n *gbNode, depth int) ([]branchPref, bool)
+	extract = func(n *gbNode, depth int) ([]branchPref, bool) {
+		if depth > 12 {
+			return nil, false
+		}
+		switch n.op {
+		case gbEmpty:
+			if n.zw != 0 {
+				return []branchPref{{leadZW: n.zw}}, true
+			}
+			return nil, false
+		case gbStar, gbQuest:
+			return nil, false
+		case gbByteClass:
+			if b, exact, ok := singleByteOf(n.bset); ok {
+				var bp branchPref
+				bp.lit = []byte{b}
+				if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') {
+					if exact {
+						bp.hasExact = true
+					} else {
+						bp.hasFolded = true
+					}
+				}
+				return []branchPref{bp}, true
+			}
+			return []branchPref{{hasPre: true, pre: n.bset}}, true
+		case gbPlus:
+			subPrefs, ok := extract(n.subs[0], depth+1)
+			if !ok {
+				return nil, false
+			}
+			for k := range subPrefs {
+				if len(subPrefs[k].lit) < 2 {
+					return nil, false
+				}
+				subPrefs[k].stopConcat = true
+			}
+			return subPrefs, true
+		case gbAlt:
+			if len(n.subs) == 0 || len(n.subs) > maxBranches {
+				return nil, false
+			}
+			var out []branchPref
+			for _, sub := range n.subs {
+				subPrefs, ok := extract(sub, depth+1)
+				if !ok {
+					return nil, false
+				}
+				out = append(out, subPrefs...)
+				if len(out) > maxBranches {
+					return nil, false
+				}
+			}
+			return out, true
+		case gbConcat:
+			if len(n.subs) == 0 {
+				return nil, false
+			}
+			cur := []branchPref{{}}
+			for i := 0; i < len(n.subs); i++ {
+				stopped := false
+				for _, c := range cur {
+					if c.stopConcat {
+						stopped = true
+						break
+					}
+				}
+				if stopped {
+					break
+				}
+				subPrefs, ok := extract(n.subs[i], depth+1)
+				if !ok {
+					break
+				}
+				if len(cur)*len(subPrefs) > maxBranches {
+					break
+				}
+				next := make([]branchPref, 0, len(cur)*len(subPrefs))
+				incompatible := false
+				for _, c := range cur {
+					for _, sp := range subPrefs {
+						if !c.hasPre && len(c.lit) == 0 {
+							m := sp
+							m.leadZW = c.leadZW | sp.leadZW
+							next = append(next, m)
+							continue
+						}
+						if sp.leadZW != 0 || sp.hasPre || len(sp.lit) == 0 {
+							incompatible = true
+							break
+						}
+						he := c.hasExact || sp.hasExact
+						hf := c.hasFolded || sp.hasFolded
+						if he && hf {
+							incompatible = true
+							break
+						}
+						nb := make([]byte, len(c.lit)+len(sp.lit))
+						copy(nb, c.lit)
+						copy(nb[len(c.lit):], sp.lit)
+						next = append(next, branchPref{
+							leadZW:     c.leadZW,
+							hasPre:     c.hasPre,
+							pre:        c.pre,
+							lit:        nb,
+							hasExact:   he,
+							hasFolded:  hf,
+							stopConcat: sp.stopConcat,
+						})
+					}
+					if incompatible {
+						break
+					}
+				}
+				if incompatible {
+					break
+				}
+				cur = next
+				minL := len(cur[0].lit)
+				for _, c := range cur[1:] {
+					if len(c.lit) < minL {
+						minL = len(c.lit)
+					}
+				}
+				if minL >= 4 {
+					break
+				}
+			}
+			for _, c := range cur {
+				if len(c.lit) < 2 || (c.hasExact && c.hasFolded) {
+					return nil, false
+				}
+			}
+			return cur, true
+		}
+		return nil, false
+	}
+
+	prefs, ok := extract(root, 0)
+	if !ok || len(prefs) == 0 {
+		return nil, false
+	}
+
+	nw := gp.nword
+	stepFollow := func(active [8]uint64) [8]uint64 {
+		var nxt [8]uint64
+		for w := 0; w < nw; w++ {
+			m := active[w]
+			for m != 0 {
+				bit := bits.TrailingZeros64(m)
+				m &= m - 1
+				p := w*64 + bit
+				orBits(&nxt, &gp.follow[p], nw)
+			}
+		}
+		return nxt
+	}
+	reachUnionByte := func(b byte, caseExact bool) [8]uint64 {
+		var r [8]uint64
+		if gp.single {
+			r[0] = gp.reach1[b]
+			if !caseExact && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+				r[0] |= gp.reach1[b^0x20]
+			}
+			return r
+		}
+		base := int(b) * nw
+		for w := 0; w < nw; w++ {
+			r[w] = gp.reachFlat[base+w]
+		}
+		if !caseExact && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+			altBase := int(b^0x20) * nw
+			for w := 0; w < nw; w++ {
+				r[w] |= gp.reachFlat[altBase+w]
+			}
+		}
+		return r
+	}
+	hasAny := func(st *[8]uint64) bool {
+		for w := 0; w < nw; w++ {
+			if st[w] != 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	out := make([]glushkovPrefTrigger, len(prefs))
+	for i, p := range prefs {
+		if len(p.lit) < 2 {
+			return nil, false
+		}
+		firstInit := gp.first
+		if gp.hasZW {
+			for _, cf := range gp.condFirst {
+				if (p.leadZW & cf.reqMask) == cf.reqMask {
+					orBits(&firstInit, &cf.bits, nw)
+				}
+			}
+		}
+		var cur [8]uint64
+		if p.hasPre {
+			for b := 0; b < 256; b++ {
+				if (p.pre[b>>6] & (uint64(1) << (b & 63))) != 0 {
+					rb := reachUnionByte(byte(b), true)
+					for w := 0; w < nw; w++ {
+						cur[w] |= firstInit[w] & rb[w]
+					}
+				}
+			}
+			if !hasAny(&cur) {
+				return nil, false
+			}
+		}
+		for li, b := range p.lit {
+			var cand [8]uint64
+			if li == 0 && !p.hasPre {
+				cand = firstInit
+			} else {
+				cand = stepFollow(cur)
+			}
+			rb := reachUnionByte(b, p.hasExact)
+			for w := 0; w < nw; w++ {
+				cur[w] = cand[w] & rb[w]
+			}
+			if !hasAny(&cur) {
+				return nil, false
+			}
+		}
+		instantAcc := false
+		for w := 0; w < nw; w++ {
+			if (cur[w] & gp.lastAny[w]) != 0 {
+				instantAcc = true
+				break
+			}
+		}
+		hasCondAcc := false
+		if gp.hasZW && len(gp.condAccept) > 0 {
+			for _, ca := range gp.condAccept {
+				for w := 0; w < nw; w++ {
+					if (cur[w] & ca.bits[w]) != 0 {
+						hasCondAcc = true
+						break
+					}
+				}
+				if hasCondAcc {
+					break
+				}
+			}
+		}
+		nx := stepFollow(cur)
+		canCont := hasAny(&nx)
+		if !canCont && gp.hasZW && len(gp.condFollow) > 0 {
+			for w := 0; w < nw && !canCont; w++ {
+				m := cur[w]
+				for m != 0 {
+					bit := bits.TrailingZeros64(m)
+					m &= m - 1
+					pos := w*64 + bit
+					if pos < len(gp.condFollow) && len(gp.condFollow[pos]) > 0 {
+						canCont = true
+						break
+					}
+				}
+			}
+		}
+		out[i] = glushkovPrefTrigger{
+			litBytes:      p.lit,
+			caseExact:     p.hasExact,
+			hasPreClass:   p.hasPre,
+			preClass:      p.pre,
+			initWords:     cur,
+			instantAccept: instantAcc,
+			leadZW:        p.leadZW,
+			hasCondAccept: hasCondAcc,
+			canContinue:   canCont,
+		}
+	}
+	return out, true
+}
+
+// minRequiredLiteralBytes computes minimum unavoidable fixed literal length along every accepting path.
+func minRequiredLiteralBytes(re *syntax.Regexp) int {
+	if re == nil {
+		return 0
+	}
+	switch re.Op {
+	case syntax.OpLiteral:
+		n := 0
+		for _, r := range re.Rune {
+			n += utf8.RuneLen(r)
+		}
+		return n
+	case syntax.OpCharClass:
+		if len(re.Rune) == 2 && re.Rune[0] == re.Rune[1] {
+			return utf8.RuneLen(re.Rune[0])
+		}
+		return 0
+	case syntax.OpCapture:
+		if len(re.Sub) > 0 {
+			return minRequiredLiteralBytes(re.Sub[0])
+		}
+		return 0
+	case syntax.OpPlus:
+		if len(re.Sub) > 0 {
+			return minRequiredLiteralBytes(re.Sub[0])
+		}
+		return 0
+	case syntax.OpRepeat:
+		if re.Min >= 1 && len(re.Sub) > 0 {
+			sub := minRequiredLiteralBytes(re.Sub[0])
+			if re.Min > 1 && sub > 0 {
+				return sub * re.Min
+			}
+			return sub
+		}
+		return 0
+	case syntax.OpAlternate:
+		if len(re.Sub) == 0 {
+			return 0
+		}
+		best := 1 << 30
+		for _, s := range re.Sub {
+			v := minRequiredLiteralBytes(s)
+			if v < best {
+				best = v
+			}
+		}
+		if best == 1<<30 {
+			return 0
+		}
+		return best
+	case syntax.OpConcat:
+		bestRun := 0
+		curRun := 0
+		maxSub := 0
+		for _, s := range re.Sub {
+			if s.Op == syntax.OpLiteral {
+				curRun += minRequiredLiteralBytes(s)
+				if curRun > bestRun {
+					bestRun = curRun
+				}
+			} else if s.Op == syntax.OpCharClass && len(s.Rune) == 2 && s.Rune[0] == s.Rune[1] {
+				curRun += utf8.RuneLen(s.Rune[0])
+				if curRun > bestRun {
+					bestRun = curRun
+				}
+			} else {
+				curRun = 0
+				v := minRequiredLiteralBytes(s)
+				if v > maxSub {
+					maxSub = v
+				}
+			}
+		}
+		if maxSub > bestRun {
+			return maxSub
+		}
+		return bestRun
+	}
+	return 0
+}
+
+// ==================== Aho-Corasick Flat Alphabet-Compressed DFA Builder ====================
+
+type acBuilderNode struct {
+	next map[uint8]int
+	fail int
+	outs []acOutEntry
+}
+
+func buildACDFA(items []struct {
+	keyBytes []byte
+	entry    acOutEntry
+}) acDFA {
+	var dfa acDFA
+	if len(items) == 0 {
+		// Trivial 1-state empty DFA (class 0 for all bytes -> state 0)
+		dfa.alphaShift = 1
+		dfa.numStates = 1
+		dfa.trans16 = []uint16{0, 0}
+		dfa.outStart = []uint32{0}
+		dfa.outEnd = []uint32{0}
+		return dfa
+	}
+
+	// Build alphabet compression table folding 'A'..'Z' onto 'a'..'z'
+	var used [256]bool
+	for _, it := range items {
+		for _, b := range it.keyBytes {
+			used[asciiLowerLUT[b]] = true
+		}
+	}
+	numClasses := 1 // 0 reserved for unused/catch-all
+	for b := 0; b < 256; b++ {
+		lb := asciiLowerLUT[b]
+		if lb != byte(b) {
+			continue // folded onto lowercase below
+		}
+		if used[b] {
+			dfa.alphaMap[b] = uint8(numClasses)
+			numClasses++
+		}
+	}
+	for b := 'A'; b <= 'Z'; b++ {
+		dfa.alphaMap[b] = dfa.alphaMap[asciiLowerLUT[b]]
+	}
+	shift := uint8(1)
+	for (1 << shift) < numClasses {
+		shift++
+	}
+	dfa.alphaShift = shift
+	stride := 1 << shift
+
+	// Build trie using compressed class IDs
+	nodes := make([]acBuilderNode, 1, 256)
+	nodes[0].next = make(map[uint8]int, 16)
+	for _, it := range items {
+		cur := 0
+		for _, b := range it.keyBytes {
+			cls := dfa.alphaMap[b]
+			nxt, ok := nodes[cur].next[cls]
+			if !ok {
+				nxt = len(nodes)
+				nodes = append(nodes, acBuilderNode{next: make(map[uint8]int, 4)})
+				nodes[cur].next[cls] = nxt
+			}
+			cur = nxt
+		}
+		nodes[cur].outs = append(nodes[cur].outs, it.entry)
+	}
+
+	// Build failure links via BFS (Aho-Corasick)
+	q := list.New()
+	for _, child := range nodes[0].next {
+		nodes[child].fail = 0
+		q.PushBack(child)
+	}
+	// Flatten full DFA transition table in state-major order (state << shift | class)
+	// Step 1: BFS order guarantees fail links exist before child failure propagation
+	flatTrans := make([]int, len(nodes)*stride)
+	// First copy state 0 transitions
+	for c := 0; c < stride; c++ {
+		if ch, ok := nodes[0].next[uint8(c)]; ok {
+			flatTrans[c] = ch
+		} else {
+			flatTrans[c] = 0
+		}
+	}
+	for q.Len() > 0 {
+		elem := q.Front()
+		q.Remove(elem)
+		u := elem.Value.(int)
+		f := nodes[u].fail
+		if len(nodes[f].outs) > 0 {
+			nodes[u].outs = append(nodes[u].outs, nodes[f].outs...)
+		}
+		uBase := u * stride
+		fBase := f * stride
+		for c := 0; c < stride; c++ {
+			if ch, ok := nodes[u].next[uint8(c)]; ok {
+				nodes[ch].fail = flatTrans[fBase+c]
+				flatTrans[uBase+c] = ch
+				q.PushBack(ch)
+			} else {
+				flatTrans[uBase+c] = flatTrans[fBase+c]
+			}
+		}
+	}
+
+	// Sort each state's output list canonically:
+	// First non-Glushkov leaf matches (longer litLen first -> earlier mFrom first, then ascending targetIdx),
+	// then Glushkov prefix triggers!
+	numStates := len(nodes)
+	dfa.numStates = numStates
+	dfa.outStart = make([]uint32, numStates)
+	dfa.outEnd = make([]uint32, numStates)
+	for st := 0; st < numStates; st++ {
+		outs := nodes[st].outs
+		if len(outs) > 1 {
+			sort.Slice(outs, func(i, j int) bool {
+				if outs[i].isGlushkov != outs[j].isGlushkov {
+					return !outs[i].isGlushkov
+				}
+				if outs[i].isTrimSuffix != outs[j].isTrimSuffix {
+					return outs[i].isTrimSuffix
+				}
+				if outs[i].litLen != outs[j].litLen {
+					return outs[i].litLen > outs[j].litLen
+				}
+				return outs[i].targetIdx < outs[j].targetIdx
+			})
+		}
+		dfa.outStart[st] = uint32(len(dfa.outFlat))
+		dfa.outFlat = append(dfa.outFlat, outs...)
+		dfa.outEnd[st] = uint32(len(dfa.outFlat))
+	}
+
+	if numStates <= 32767 {
+		dfa.use32 = false
+		dfa.trans16 = make([]uint16, len(flatTrans))
+		for idx, dst := range flatTrans {
+			v := uint16(dst)
+			if dfa.outEnd[dst] > dfa.outStart[dst] {
+				v |= 0x8000
+			}
+			dfa.trans16[idx] = v
+		}
+	} else {
+		dfa.use32 = true
+		dfa.trans32 = make([]uint32, len(flatTrans))
+		for idx, dst := range flatTrans {
+			v := uint32(dst)
+			if dfa.outEnd[dst] > dfa.outStart[dst] {
+				v |= 0x80000000
+			}
+			dfa.trans32[idx] = v
+		}
+	}
+	return dfa
+}
+
+type trieBuildItem struct {
+	lit      string
+	caseless bool
+	out      trieOutEntry
+}
+
+type trieNFAState struct {
+	edges map[byte][]int
+	outs  []trieOutEntry
+}
+
+func appendUniqueSortedInt(dst []int, v int) []int {
+	for _, x := range dst {
+		if x == v {
+			return dst
+		}
+	}
+	return append(dst, v)
+}
+
+func encodeIntSubsetKey(states []int, scratch []byte) (string, []byte) {
+	need := len(states) * 4
+	if cap(scratch) < need {
+		scratch = make([]byte, need)
+	}
+	buf := scratch[:need]
+	for i, s := range states {
+		buf[i*4+0] = byte(s)
+		buf[i*4+1] = byte(s >> 8)
+		buf[i*4+2] = byte(s >> 16)
+		buf[i*4+3] = byte(s >> 24)
+	}
+	return string(buf), scratch
+}
+
+func buildPureTrieDFA(items []trieBuildItem) (pureTrieDFA, error) {
+	var dfa pureTrieDFA
+	nfa := []trieNFAState{{edges: make(map[byte][]int, 8)}}
+	activeCount := 0
+	for _, it := range items {
+		if len(it.lit) == 0 {
+			continue
+		}
+		activeCount++
+		cur := 0
+		for i := 0; i < len(it.lit); i++ {
+			b := it.lit[i]
+			nxt := len(nfa)
+			nfa = append(nfa, trieNFAState{edges: make(map[byte][]int, 2)})
+			if nfa[cur].edges == nil {
+				nfa[cur].edges = make(map[byte][]int, 2)
+			}
+			nfa[cur].edges[b] = appendUniqueSortedInt(nfa[cur].edges[b], nxt)
+			if it.caseless {
+				if b >= 'a' && b <= 'z' {
+					ub := b - ('a' - 'A')
+					nfa[cur].edges[ub] = appendUniqueSortedInt(nfa[cur].edges[ub], nxt)
+				} else if b >= 'A' && b <= 'Z' {
+					lb := b + ('a' - 'A')
+					nfa[cur].edges[lb] = appendUniqueSortedInt(nfa[cur].edges[lb], nxt)
+				}
+			}
+			cur = nxt
+		}
+		out := it.out
+		out.litLen = uint16(len(it.lit))
+		nfa[cur].outs = append(nfa[cur].outs, out)
+	}
+	if activeCount == 0 {
+		return dfa, nil
+	}
+
+	// Column equivalence across [0..255]: unused bytes collapse to class 0.
+	sigMap := make(map[string]uint8, 64)
+	sigMap[""] = 0
+	clsRep := make([]byte, 1, 64)
+	var colSigBuf []byte
+	for b := 0; b < 256; b++ {
+		colSigBuf = colSigBuf[:0]
+		for sid := 0; sid < len(nfa); sid++ {
+			tgs := nfa[sid].edges[byte(b)]
+			if len(tgs) == 0 {
+				continue
+			}
+			colSigBuf = append(colSigBuf, byte(sid), byte(sid>>8), byte(sid>>16), byte(len(tgs)))
+			for _, t := range tgs {
+				colSigBuf = append(colSigBuf, byte(t), byte(t>>8), byte(t>>16))
+			}
+		}
+		sig := string(colSigBuf)
+		if cls, ok := sigMap[sig]; ok {
+			dfa.alphaMap[b] = cls
+		} else {
+			cls := uint8(len(clsRep))
+			sigMap[sig] = cls
+			clsRep = append(clsRep, byte(b))
+			dfa.alphaMap[b] = cls
+		}
+	}
+	numClasses := len(clsRep)
+	shift := uint8(1)
+	for (1 << shift) < numClasses {
+		shift++
+	}
+	dfa.alphaShift = shift
+	stride := 1 << shift
+
+	// Subset construction BFS.
+	subsets := make([][]int, 1, 64)
+	subsets[0] = []int{0}
+	subsetIDs := make(map[string]int, 64)
+	var keyScratch []byte
+	k0, keyScratch := encodeIntSubsetKey(subsets[0], keyScratch)
+	subsetIDs[k0] = 0
+
+	stateOuts := make([][]trieOutEntry, 1, 64)
+	flatTrans := make([]int, 0, 64*stride)
+
+	for u := 0; u < len(subsets); u++ {
+		sub := subsets[u]
+		var uOuts []trieOutEntry
+		for _, sid := range sub {
+			if len(nfa[sid].outs) > 0 {
+				uOuts = append(uOuts, nfa[sid].outs...)
+			}
+		}
+		if u < len(stateOuts) {
+			stateOuts[u] = uOuts
+		}
+
+		rowStart := len(flatTrans)
+		flatTrans = append(flatTrans, make([]int, stride)...)
+		for c := 0; c < stride; c++ {
+			flatTrans[rowStart+c] = int(DeadDFAState)
+		}
+
+		for c := 1; c < numClasses; c++ {
+			rep := clsRep[c]
+			var nxtSub []int
+			for _, sid := range sub {
+				if tgs := nfa[sid].edges[rep]; len(tgs) > 0 {
+					for _, t := range tgs {
+						nxtSub = appendUniqueSortedInt(nxtSub, t)
+					}
+				}
+			}
+			if len(nxtSub) == 0 {
+				flatTrans[rowStart+c] = int(DeadDFAState)
+				continue
+			}
+			sort.Ints(nxtSub)
+			var k string
+			k, keyScratch = encodeIntSubsetKey(nxtSub, keyScratch)
+			dst, ok := subsetIDs[k]
+			if !ok {
+				dst = len(subsets)
+				if dst >= int(DeadDFAState) {
+					return pureTrieDFA{}, errors.New("ragel: prefix trie DFA exceeds 65534 states")
+				}
+				subsets = append(subsets, nxtSub)
+				stateOuts = append(stateOuts, nil)
+				subsetIDs[k] = dst
+			}
+			flatTrans[rowStart+c] = dst
+		}
+	}
+
+	numStates := len(subsets)
+	dfa.enabled = true
+	dfa.numStates = numStates
+	dfa.outStart = make([]uint32, numStates)
+	dfa.outEnd = make([]uint32, numStates)
+	for st := 0; st < numStates; st++ {
+		dfa.outStart[st] = uint32(len(dfa.outFlat))
+		dfa.outFlat = append(dfa.outFlat, stateOuts[st]...)
+		dfa.outEnd[st] = uint32(len(dfa.outFlat))
+	}
+	dfa.trans = make([]uint32, len(flatTrans))
+	for i, dst := range flatTrans {
+		if dst == int(DeadDFAState) {
+			dfa.trans[i] = uint32(DeadDFAState)
+		} else {
+			v := uint32(dst)
+			if dfa.outEnd[dst] > dfa.outStart[dst] {
+				v |= 0x80000000
+			}
+			dfa.trans[i] = v
+		}
+	}
+	return dfa, nil
+}
+
+type normalizedDFA struct {
+	spec          parallelDFASpec
+	numStates     int
+	targets       []DFAState
+	effIDs        []int
+	effSlices     [][]compiledDFAEffect
+	eofMap        map[DFAState][]compiledDFAEffect
+	eligibleMerge bool
+}
+
+func convertDFAEffects(effs []DFAEffect) []compiledDFAEffect {
+	if len(effs) == 0 {
+		return nil
+	}
+	out := make([]compiledDFAEffect, len(effs))
+	for i, e := range effs {
+		out[i] = compiledDFAEffect{
+			op:  e.op,
+			id:  e.id,
+			val: e.val,
+			fn:  e.fn,
+		}
+	}
+	return out
+}
+
+func compileDenseParallelDFA(nd *normalizedDFA) compiledParallelDFA {
+	spec := nd.spec
+	n := nd.numStates
+	// Column compression for standalone DFA.
+	sigMap := make(map[string]uint8, 64)
+	var clsRep []byte
+	var alphaMap [256]uint8
+	sigBuf := make([]byte, 0, n*4)
+	for b := 0; b < 256; b++ {
+		sigBuf = sigBuf[:0]
+		for s := 0; s < n; s++ {
+			idx := s*256 + b
+			t := nd.targets[idx]
+			eid := nd.effIDs[idx]
+			sigBuf = append(sigBuf, byte(t), byte(t>>8), byte(eid), byte(eid>>8))
+		}
+		sig := string(sigBuf)
+		if cls, ok := sigMap[sig]; ok {
+			alphaMap[b] = cls
+		} else {
+			cls := uint8(len(clsRep))
+			sigMap[sig] = cls
+			clsRep = append(clsRep, byte(b))
+			alphaMap[b] = cls
+		}
+	}
+	numClasses := len(clsRep)
+	shift := uint8(0)
+	for (1 << shift) < numClasses {
+		shift++
+	}
+	stride := 1 << shift
+
+	out := compiledParallelDFA{
+		id:         spec.id,
+		name:       spec.name,
+		autoStart:  spec.autoStart,
+		numStates:  n,
+		alphaMap:   alphaMap,
+		alphaShift: shift,
+		trans:      make([]uint32, n*stride),
+	}
+	for i := range out.trans {
+		out.trans[i] = uint32(DeadDFAState)
+	}
+	for s := 0; s < n; s++ {
+		row := s * stride
+		for c := 0; c < numClasses; c++ {
+			rep := int(clsRep[c])
+			idx := s*256 + rep
+			nxt := nd.targets[idx]
+			eid := nd.effIDs[idx]
+			if eid == 0 {
+				out.trans[row+c] = uint32(nxt)
+			} else {
+				es := uint32(len(out.effects))
+				out.effects = append(out.effects, nd.effSlices[eid]...)
+				ee := uint32(len(out.effects))
+				eIdx := uint32(len(out.effTable))
+				out.effTable = append(out.effTable, dfaTransWithEff{
+					nextState: uint16(nxt),
+					effStart:  es,
+					effEnd:    ee,
+				})
+				out.trans[row+c] = 0x80000000 | eIdx
+			}
+		}
+	}
+	if len(nd.eofMap) > 0 {
+		out.eofStart = make([]uint32, n)
+		out.eofEnd = make([]uint32, n)
+		for s := 0; s < n; s++ {
+			if eofs := nd.eofMap[DFAState(s)]; len(eofs) > 0 {
+				out.eofStart[s] = uint32(len(out.effects))
+				out.effects = append(out.effects, eofs...)
+				out.eofEnd[s] = uint32(len(out.effects))
+			}
+		}
+	}
+	return out
+}
+
+func encodeStateTupleKey(tup []DFAState, scratch []byte) (string, []byte) {
+	need := len(tup) * 2
+	if cap(scratch) < need {
+		scratch = make([]byte, need)
+	}
+	buf := scratch[:need]
+	for i, st := range tup {
+		buf[i*2] = byte(st)
+		buf[i*2+1] = byte(st >> 8)
+	}
+	return string(buf), scratch
+}
+
+func tryBuildProductDFA(bucket []normalizedDFA, maxStates int) (compiledProductDFA, bool) {
+	k := len(bucket)
+	if k == 0 {
+		return compiledProductDFA{}, false
+	}
+
+	// Column equivalence across all components in bucket.
+	sigMap := make(map[string]uint8, 64)
+	var clsRep []byte
+	var alphaMap [256]uint8
+	sigBuf := make([]byte, 0, 128)
+	for b := 0; b < 256; b++ {
+		sigBuf = sigBuf[:0]
+		for ci := 0; ci < k; ci++ {
+			nd := &bucket[ci]
+			for s := 0; s < nd.numStates; s++ {
+				idx := s*256 + b
+				t := nd.targets[idx]
+				eid := nd.effIDs[idx]
+				if t != DeadDFAState || eid != 0 {
+					sigBuf = append(sigBuf, byte(ci), byte(s), byte(s>>8), byte(t), byte(t>>8), byte(eid), byte(eid>>8))
+				}
+			}
+		}
+		sig := string(sigBuf)
+		if cls, ok := sigMap[sig]; ok {
+			alphaMap[b] = cls
+		} else {
+			cls := uint8(len(clsRep))
+			sigMap[sig] = cls
+			clsRep = append(clsRep, byte(b))
+			alphaMap[b] = cls
+		}
+	}
+	numClasses := len(clsRep)
+	shift := uint8(0)
+	for (1 << shift) < numClasses {
+		shift++
+	}
+	stride := 1 << shift
+
+	// Reachable product state BFS.
+	tuples := make([][]DFAState, 1, 64)
+	tuples[0] = make([]DFAState, k) // all DFAStart (0)
+	visited := make(map[string]int, 64)
+	var keyScratch []byte
+	k0, keyScratch := encodeStateTupleKey(tuples[0], keyScratch)
+	visited[k0] = 0
+
+	deadTuple := make([]DFAState, k)
+	for i := 0; i < k; i++ {
+		deadTuple[i] = DeadDFAState
+	}
+	deadKey, keyScratch := encodeStateTupleKey(deadTuple, keyScratch)
+
+	var prod compiledProductDFA
+	prod.compIDs = make([]DFAID, k)
+	for i := 0; i < k; i++ {
+		prod.compIDs[i] = bucket[i].spec.id
+	}
+	prod.alphaMap = alphaMap
+	prod.alphaShift = shift
+	prod.deadState = uint16(DeadDFAState)
+
+	var transTmp []uint32
+	nxtTuple := make([]DFAState, k)
+	var edgeEff []compiledDFAEffect
+
+	for u := 0; u < len(tuples); u++ {
+		tup := tuples[u]
+		rowStart := len(transTmp)
+		transTmp = append(transTmp, make([]uint32, stride)...)
+		for c := 0; c < stride; c++ {
+			transTmp[rowStart+c] = uint32(u)
+		}
+
+		for c := 0; c < numClasses; c++ {
+			rep := int(clsRep[c])
+			edgeEff = edgeEff[:0]
+			for ci := 0; ci < k; ci++ {
+				sj := tup[ci]
+				if sj == DeadDFAState {
+					nxtTuple[ci] = DeadDFAState
+					continue
+				}
+				nd := &bucket[ci]
+				idx := int(sj)*256 + rep
+				nxtTuple[ci] = nd.targets[idx]
+				eid := nd.effIDs[idx]
+				if eid != 0 {
+					edgeEff = append(edgeEff, nd.effSlices[eid]...)
+				}
+			}
+			var nk string
+			nk, keyScratch = encodeStateTupleKey(nxtTuple, keyScratch)
+			dst, ok := visited[nk]
+			if !ok {
+				dst = len(tuples)
+				if dst >= maxStates {
+					return compiledProductDFA{}, false
+				}
+				cp := make([]DFAState, k)
+				copy(cp, nxtTuple)
+				tuples = append(tuples, cp)
+				visited[nk] = dst
+				if nk == deadKey {
+					prod.deadState = uint16(dst)
+				}
+			}
+			if len(edgeEff) == 0 {
+				transTmp[rowStart+c] = uint32(dst)
+			} else {
+				es := uint32(len(prod.effects))
+				prod.effects = append(prod.effects, edgeEff...)
+				ee := uint32(len(prod.effects))
+				eIdx := uint32(len(prod.effTable))
+				prod.effTable = append(prod.effTable, dfaTransWithEff{
+					nextState: uint16(dst),
+					effStart:  es,
+					effEnd:    ee,
+				})
+				transTmp[rowStart+c] = 0x80000000 | eIdx
+			}
+		}
+	}
+
+	numStates := len(tuples)
+	prod.numStates = numStates
+	prod.trans = transTmp
+	prod.stateTuple = make([]DFAState, numStates*k)
+	hasAnyEOF := false
+	for ci := 0; ci < k; ci++ {
+		if len(bucket[ci].eofMap) > 0 {
+			hasAnyEOF = true
+			break
+		}
+	}
+	prod.hasEOF = hasAnyEOF
+	if hasAnyEOF {
+		prod.eofStart = make([]uint32, numStates)
+		prod.eofEnd = make([]uint32, numStates)
+	}
+	for st := 0; st < numStates; st++ {
+		copy(prod.stateTuple[st*k:(st+1)*k], tuples[st])
+		if hasAnyEOF {
+			prod.eofStart[st] = uint32(len(prod.effects))
+			for ci := 0; ci < k; ci++ {
+				if tuples[st][ci] != DeadDFAState && len(bucket[ci].eofMap) > 0 {
+					if eofs := bucket[ci].eofMap[tuples[st][ci]]; len(eofs) > 0 {
+						prod.effects = append(prod.effects, eofs...)
+					}
+				}
+			}
+			prod.eofEnd[st] = uint32(len(prod.effects))
+		}
+	}
+	return prod, true
+}
+
+func compileParallelAndProductDFAs(specs []parallelDFASpec) (
+	prodDFAs []compiledProductDFA,
+	standaloneDFAs []compiledParallelDFA,
+	dfaAutoStartMask uint64,
+	standaloneAutoMask uint64,
+	dfaToStandalone [MaxParallelDFAs]int8,
+	prodOfDFA [MaxParallelDFAs]int8,
+	prodSlotOfDFA [MaxParallelDFAs]int8,
+) {
+	for i := range dfaToStandalone {
+		dfaToStandalone[i] = -1
+		prodOfDFA[i] = -1
+		prodSlotOfDFA[i] = -1
+	}
+	if len(specs) == 0 {
+		return
+	}
+
+	targeted := make([]bool, len(specs))
+	for _, sp := range specs {
+		for _, effs := range sp.transEff {
+			for _, e := range effs {
+				if e.op == dfaEffEnterDFA || e.op == dfaEffRestartDFA {
+					if int(e.id) < len(targeted) {
+						targeted[e.id] = true
+					}
+				}
+			}
+		}
+		for _, eof := range sp.eofEntries {
+			for _, e := range eof.effects {
+				if e.op == dfaEffEnterDFA || e.op == dfaEffRestartDFA {
+					if int(e.id) < len(targeted) {
+						targeted[e.id] = true
+					}
+				}
+			}
+		}
+	}
+
+	norms := make([]normalizedDFA, len(specs))
+	var effSigBuf []byte
+	for i, sp := range specs {
+		n := int(sp.numStates)
+		if n <= 0 {
+			n = 1
+		}
+		targets := make([]DFAState, n*256)
+		for idx := range targets {
+			targets[idx] = DeadDFAState
+		}
+		effIDs := make([]int, n*256)
+		effIntern := make(map[string]int, 16)
+		effSlices := make([][]compiledDFAEffect, 1, 16) // 0 = empty
+
+		canMerge := sp.autoStart && !targeted[i]
+		for k, to := range sp.transTarget {
+			if int(k.from) < n {
+				targets[int(k.from)*256+int(k.b)] = to
+			}
+		}
+		for k, effs := range sp.transEff {
+			if int(k.from) >= n || len(effs) == 0 {
+				continue
+			}
+			effSigBuf = effSigBuf[:0]
+			for _, e := range effs {
+				if e.op == dfaEffAction || e.op == dfaEffPark || e.op == dfaEffEnterDFA || e.op == dfaEffRestartDFA || e.op == dfaEffEnterSub {
+					canMerge = false
+				}
+				if e.op == dfaEffAction {
+					// Func pointers cannot be compared bytewise into canonical IDs cleanly; assign unique key per edge.
+					effSigBuf = append(effSigBuf, 0xff, byte(k.from), byte(k.from>>8), k.b)
+					break
+				}
+				effSigBuf = append(effSigBuf, byte(e.op), byte(e.id), byte(e.id>>8), byte(e.val), byte(e.val>>8), byte(e.val>>16), byte(e.val>>24))
+			}
+			var eid int
+			if len(effSigBuf) > 0 && effSigBuf[0] == 0xff {
+				eid = len(effSlices)
+				effSlices = append(effSlices, convertDFAEffects(effs))
+			} else {
+				sig := string(effSigBuf)
+				if existing, ok := effIntern[sig]; ok {
+					eid = existing
+				} else {
+					eid = len(effSlices)
+					effIntern[sig] = eid
+					effSlices = append(effSlices, convertDFAEffects(effs))
+				}
+			}
+			effIDs[int(k.from)*256+int(k.b)] = eid
+		}
+
+		var eofMap map[DFAState][]compiledDFAEffect
+		if len(sp.eofEntries) > 0 {
+			eofMap = make(map[DFAState][]compiledDFAEffect, len(sp.eofEntries))
+			for _, ent := range sp.eofEntries {
+				if int(ent.state) >= n || len(ent.effects) == 0 {
+					continue
+				}
+				for _, e := range ent.effects {
+					if e.op == dfaEffAction || e.op == dfaEffPark || e.op == dfaEffEnterDFA || e.op == dfaEffRestartDFA || e.op == dfaEffEnterSub {
+						canMerge = false
+					}
+				}
+				eofMap[ent.state] = append(eofMap[ent.state], convertDFAEffects(ent.effects)...)
+			}
+		}
+
+		norms[i] = normalizedDFA{
+			spec:          sp,
+			numStates:     n,
+			targets:       targets,
+			effIDs:        effIDs,
+			effSlices:     effSlices,
+			eofMap:        eofMap,
+			eligibleMerge: canMerge,
+		}
+		if sp.autoStart {
+			dfaAutoStartMask |= uint64(1) << sp.id
+		}
+	}
+
+	const maxProductStates = 512
+	var curBucket []normalizedDFA
+	var curProd compiledProductDFA
+	hasCurProd := false
+
+	flushProduct := func() {
+		if !hasCurProd {
+			return
+		}
+		pIdx := len(prodDFAs)
+		prodDFAs = append(prodDFAs, curProd)
+		for slot, compID := range curProd.compIDs {
+			prodOfDFA[compID] = int8(pIdx)
+			prodSlotOfDFA[compID] = int8(slot)
+		}
+		curBucket = curBucket[:0]
+		hasCurProd = false
+	}
+
+	addStandalone := func(nd *normalizedDFA) {
+		sIdx := len(standaloneDFAs)
+		standaloneDFAs = append(standaloneDFAs, compileDenseParallelDFA(nd))
+		dfaToStandalone[nd.spec.id] = int8(sIdx)
+		if nd.spec.autoStart {
+			standaloneAutoMask |= uint64(1) << nd.spec.id
+		}
+	}
+
+	for i := range norms {
+		nd := norms[i]
+		if !nd.eligibleMerge {
+			addStandalone(&nd)
+			continue
+		}
+		candBucket := append(curBucket, nd)
+		if candProd, ok := tryBuildProductDFA(candBucket, maxProductStates); ok {
+			curBucket = candBucket
+			curProd = candProd
+			hasCurProd = true
+			continue
+		}
+		flushProduct()
+		soloBucket := []normalizedDFA{nd}
+		if soloProd, ok := tryBuildProductDFA(soloBucket, maxProductStates); ok {
+			curBucket = soloBucket
+			curProd = soloProd
+			hasCurProd = true
+		} else {
+			addStandalone(&nd)
+		}
+	}
+	flushProduct()
+	return
+}
+
+// ==================== Unified Stream Compiler Integration ====================
+
+type unwrappedRuleProps struct {
+	guards  []guardSpec
+	actions []ActionFunc
+	flags   []FlagID
+	slots   []slotDelta
+	cat     int
+}
+
+func unwrapRuleModifiers(e Expr) (Expr, unwrappedRuleProps) {
+	props := unwrappedRuleProps{cat: -1}
+	for e != nil {
+		switch x := e.(type) {
+		case *flagWrapExpr:
+			props.flags = append(props.flags, x.flag)
+			e = x.inner
+		case *countWrapExpr:
+			props.slots = append(props.slots, slotDelta{slot: x.slot, delta: x.delta})
+			e = x.inner
+		case *actionWrapExpr:
+			if x.fn != nil {
+				props.actions = append(props.actions, x.fn)
+			}
+			e = x.inner
+		case *guardWrapExpr:
+			if x.kind != guardNone {
+				props.guards = append(props.guards, guardSpec{
+					kind:     x.kind,
+					argByte:  x.argByte,
+					argReg:   x.argReg,
+					argLimit: x.argLimit,
+					argMask:  x.argMask,
+				})
+			}
+			e = x.inner
+		case *catWrapExpr:
+			if props.cat < 0 {
+				props.cat = int(x.cat)
+			}
+			e = x.inner
+		case *stepCombExpr:
+			e = x.inner
+		default:
+			return e, props
+		}
+	}
+	return nil, props
+}
+
+func (b *Builder) hasMachineRules() bool {
+	if len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0 {
+		return true
+	}
+	for _, ms := range b.machines {
+		if len(ms.rules) > 0 || len(ms.prefixes) > 0 || len(ms.lineStarts) > 0 || len(ms.suffixes) > 0 || ms.onAnyByte != nil || ms.onEOF != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
+	b.ensureMachine(MachineMain)
+
+	cs := &compilerState{
+		internMap: make(map[patternKey]minirehs.PatternID, 128),
+	}
+
+	type rawBindTask struct {
+		mid     MachineID
+		pid     minirehs.PatternID
+		binding patBinding
+	}
+	var bindTasks []rawBindTask
+
+	// Recursively compile a checkpoint/gate/standalone rule expression into physical patterns + bindings
+	var compileExprInto func(mid MachineID, e Expr, inheritedCat int, gOp gateOp, gFlag ContextFlag, accProps unwrappedRuleProps) ([]minirehs.PatternID, error)
+	compileExprInto = func(mid MachineID, e Expr, inheritedCat int, gOp gateOp, gFlag ContextFlag, accProps unwrappedRuleProps) ([]minirehs.PatternID, error) {
+		if e == nil {
+			return nil, nil
+		}
+		core, localProps := unwrapRuleModifiers(e)
+		if core == nil {
+			return nil, nil
+		}
+		cat := inheritedCat
+		if localProps.cat >= 0 {
+			cat = localProps.cat
+		}
+		var merged unwrappedRuleProps
+		merged.cat = cat
+		merged.guards = append(append([]guardSpec(nil), accProps.guards...), localProps.guards...)
+		merged.actions = append(append([]ActionFunc(nil), localProps.actions...), accProps.actions...)
+		merged.flags = append(append([]FlagID(nil), accProps.flags...), localProps.flags...)
+		merged.slots = append(append([]slotDelta(nil), accProps.slots...), localProps.slots...)
+
+		// If core is Alt(...), distribute wrappers across branches
+		if alt, ok := core.(*altCombExpr); ok {
+			var out []minirehs.PatternID
+			seen := make(map[minirehs.PatternID]bool, len(alt.branches))
+			for _, br := range alt.branches {
+				sub, err := compileExprInto(mid, br, cat, gOp, gFlag, merged)
+				if err != nil {
+					return nil, err
+				}
+				for _, pid := range sub {
+					if !seen[pid] {
+						seen[pid] = true
+						out = append(out, pid)
+					}
+				}
+			}
+			return out, nil
+		}
+
+		// Compile leaf node (Lit, Re, or fusible Seq)
+		var pid minirehs.PatternID
+		var err error
+		switch x := core.(type) {
+		case *litAtomExpr:
+			expr, err2 := buildFactoredLiteralRegex(x.lits)
+			if err2 != nil {
+				return nil, err2
+			}
+			var fl minirehs.Flag
+			if x.caseless {
+				fl |= minirehs.FlagCaseless
+			}
+			pid, err = cs.intern(expr, fl, cat, gOp, gFlag)
+		case *regexAtomExpr:
+			pid, err = cs.intern(x.expr, x.flags, cat, gOp, gFlag)
+		case *seqCombExpr:
+			fused, fl, fusedCat, ok := fuseSubgraphRegex(x, cat)
+			if !ok || !canCompileStreamingPattern(fused, fl) {
+				if leftSeq, rightSeq, splitOK := splitSeqBranch(x); splitOK {
+					subL, errL := compileExprInto(mid, leftSeq, cat, gOp, gFlag, merged)
+					if errL != nil {
+						return nil, errL
+					}
+					subR, errR := compileExprInto(mid, rightSeq, cat, gOp, gFlag, merged)
+					if errR != nil {
+						return nil, errR
+					}
+					out := make([]minirehs.PatternID, 0, len(subL)+len(subR))
+					seen := make(map[minirehs.PatternID]bool, len(subL)+len(subR))
+					for _, p := range subL {
+						if !seen[p] {
+							seen[p] = true
+							out = append(out, p)
+						}
+					}
+					for _, p := range subR {
+						if !seen[p] {
+							seen[p] = true
+							out = append(out, p)
+						}
+					}
+					return out, nil
+				}
+			}
+			if !ok {
+				return nil, errors.New("ragel: unfusible Seq inside single step (wrap inner items with Step or keep Gap <= 48)")
+			}
+			cat = fusedCat
+			pid, err = cs.intern(fused, fl, cat, gOp, gFlag)
+		default:
+			return nil, fmt.Errorf("ragel: unsupported checkpoint expression %T", core)
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		if mid != MachineMain || len(merged.guards) > 0 || len(merged.actions) > 0 || len(merged.flags) > 0 || len(merged.slots) > 0 {
+			var pb patBinding
+			pb.guards = merged.guards
+			pb.actions = merged.actions
+			pb.flags = merged.flags
+			pb.slots = merged.slots
+			pb.gOp = gOp
+			pb.gFlag = gFlag
+			if cat >= 0 && cat < MaxCategories {
+				pb.primaryCat = uint8(cat) + 1
+			}
+			bindTasks = append(bindTasks, rawBindTask{mid: mid, pid: pid, binding: pb})
+		}
+		return []minirehs.PatternID{pid}, nil
+	}
+
+	// 1. Gates (in MachineMain)
+	for _, g := range b.gates {
+		pids, err := compileExprInto(MachineMain, g.expr, -1, g.op, g.flag, unwrappedRuleProps{cat: -1})
+		if err != nil {
+			return nil, fmt.Errorf("ragel.Compile gate(flag=0x%x): %w", g.flag, err)
+		}
+		if len(pids) == 0 {
+			return nil, fmt.Errorf("ragel.Compile gate(flag=0x%x): produced 0 patterns", g.flag)
+		}
+	}
+
+	// 2. Chains (in MachineMain)
+	numChains := len(b.chains)
+	allSteps := make([][]compiledStep, numChains)
+	chainNames := make([]string, numChains)
+	chainGroups := make([]CategoryID, numChains)
+	totalSteps := make([]uint8, numChains)
+	invTotalSteps := make([]float32, numChains)
+	chainStepBase := make([]uint32, numChains)
+	chainOptMask := make([]uint32, numChains)
+	totalSlots := 0
+
+	for ci, ch := range b.chains {
+		chainNames[ci] = ch.name
+		chainGroups[ci] = ch.group
+
+		var rawItems []Expr
+		flattenTopSeq(ch.steps, &rawItems)
+
+		var steps []compiledStep
+		pendingGap := int32(DefaultMaxGap)
+		hasExplicitGap := false
+
+		for _, it := range rawItems {
+			if g, ok := it.(*gapCombExpr); ok {
+				pendingGap = int32(g.maxBytes)
+				hasExplicitGap = true
+				continue
+			}
+			isOpt := false
+			target := it
+			if st, ok := target.(*stepCombExpr); ok {
+				target = st.inner
+			}
+			if op, ok := target.(*optCombExpr); ok {
+				isOpt = true
+				target = op.inner
+				if st, ok := target.(*stepCombExpr); ok {
+					target = st.inner
+				}
+			}
+			pids, err := compileExprInto(MachineMain, target, -1, gateNone, 0, unwrappedRuleProps{cat: -1})
+			if err != nil {
+				return nil, fmt.Errorf("ragel.Compile chain %q: %w", ch.name, err)
+			}
+			if len(pids) == 0 {
+				continue
+			}
+			gap := pendingGap
+			if len(steps) == 0 && !hasExplicitGap {
+				gap = 0
+			}
+			steps = append(steps, compiledStep{pids: pids, maxGap: gap, optional: isOpt})
+			pendingGap = DefaultMaxGap
+			hasExplicitGap = false
+		}
+		if len(steps) == 0 {
+			return nil, fmt.Errorf("ragel.Compile chain %q has 0 executable steps", ch.name)
+		}
+		if len(steps) > 31 {
+			return nil, fmt.Errorf("ragel.Compile chain %q exceeds 31 steps (%d)", ch.name, len(steps))
+		}
+		allSteps[ci] = steps
+		L := len(steps)
+		totalSteps[ci] = uint8(L)
+		invTotalSteps[ci] = 1.0 / float32(L)
+		chainStepBase[ci] = uint32(totalSlots)
+		totalSlots += L
+
+		var optMask uint32
+		for si, st := range steps {
+			if st.optional {
+				optMask |= 1 << uint(si)
+			}
+		}
+		chainOptMask[ci] = optMask
+	}
+
+	// 3. Machine-scoped standalone rules (Flag / Count / Action)
+	for _, ms := range b.machines {
+		for _, r := range ms.rules {
+			if _, err := compileExprInto(ms.id, r.expr, -1, gateNone, 0, unwrappedRuleProps{cat: -1}); err != nil {
+				return nil, fmt.Errorf("ragel.Compile machine %q: %w", ms.name, err)
+			}
+		}
+	}
+
+	// Build flat CSR entryTable / advanceTable for MachineMain chains
+	numPats := len(cs.patterns)
+	perPatEntries := make([][]entryEdge, numPats)
+	perPatAdvances := make([][]advanceEdge, numPats)
+	for ci, steps := range allSteps {
+		cid := ChainID(ci)
+		for si := 0; si < len(steps); si++ {
+			if si == 0 {
+				for _, pid := range steps[0].pids {
+					perPatEntries[pid] = appendUniqueEntry(perPatEntries[pid], entryEdge{chainID: cid})
+				}
+			} else {
+				for _, pid := range steps[si].pids {
+					perPatAdvances[pid] = append(perPatAdvances[pid], advanceEdge{
+						chainID: cid,
+						stepIdx: uint8(si),
+						maxGap:  steps[si].maxGap,
+					})
+				}
+			}
+		}
+	}
+	var entryTable []entryEdge
+	var advanceTable []advanceEdge
+	for pid := 0; pid < numPats; pid++ {
+		ents := perPatEntries[pid]
+		advs := perPatAdvances[pid]
+		sort.Slice(advs, func(i, j int) bool {
+			if advs[i].chainID != advs[j].chainID {
+				return advs[i].chainID < advs[j].chainID
+			}
+			return advs[i].stepIdx > advs[j].stepIdx
+		})
+		cs.metas[pid].entryStart = uint32(len(entryTable))
+		entryTable = append(entryTable, ents...)
+		cs.metas[pid].entryEnd = uint32(len(entryTable))
+		cs.metas[pid].advanceStart = uint32(len(advanceTable))
+		advanceTable = append(advanceTable, advs...)
+		cs.metas[pid].advanceEnd = uint32(len(advanceTable))
+	}
+
+	// Attempt to compile ALL machines natively via pure-Go AC DFA + Glushkov NFAs!
+	numMachines := len(b.machines)
+	hasExtraStreamFeatures := numMachines > 1 || b.numFlags > 0 || b.numSlots > 0 || b.numRegs > 0 || len(bindTasks) > 0 || len(b.parallelDFAs) > 0 || len(b.trackStateSpecs) > 0
+	for _, ms := range b.machines {
+		if ms.onAnyByte != nil || ms.onEOF != nil || len(ms.prefixes) > 0 || len(ms.lineStarts) > 0 || len(ms.suffixes) > 0 {
+			hasExtraStreamFeatures = true
+		}
+	}
+
+	machines := make([]compiledMachine, numMachines)
+	maxGlushkov := 0
+	canStreamNatively := true
+	var failedPatID minirehs.PatternID
+	var failedExpr string
+
+	// Group bindings by machine
+	perMachinePats := make([]map[minirehs.PatternID]uint16, numMachines)
+	perMachinePatOrder := make([][]minirehs.PatternID, numMachines)
+	perMachineBinds := make([][][]patBinding, numMachines)
+	for mid := 0; mid < numMachines; mid++ {
+		perMachinePats[mid] = make(map[minirehs.PatternID]uint16)
+	}
+	getLocalPat := func(mid MachineID, pid minirehs.PatternID) uint16 {
+		m := perMachinePats[mid]
+		if lidx, ok := m[pid]; ok {
+			return lidx
+		}
+		lidx := uint16(len(perMachinePatOrder[mid]))
+		m[pid] = lidx
+		perMachinePatOrder[mid] = append(perMachinePatOrder[mid], pid)
+		perMachineBinds[mid] = append(perMachineBinds[mid], nil)
+		return lidx
+	}
+
+	// Ensure EVERY MachineMain chain/gate pattern has a default guardless binding on MachineMain
+	for pid := 0; pid < numPats; pid++ {
+		pm := cs.metas[pid]
+		hasMainChainOrGate := pm.gOp != gateNone || pm.primaryCat != 0 || pm.entryEnd > pm.entryStart || pm.advanceEnd > pm.advanceStart
+		if hasMainChainOrGate {
+			lidx := getLocalPat(MachineMain, minirehs.PatternID(pid))
+			perMachineBinds[MachineMain][lidx] = append(perMachineBinds[MachineMain][lidx], patBinding{
+				gOp:          pm.gOp,
+				gFlag:        pm.gFlag,
+				primaryCat:   pm.primaryCat,
+				entryStart:   pm.entryStart,
+				entryEnd:     pm.entryEnd,
+				advanceStart: pm.advanceStart,
+				advanceEnd:   pm.advanceEnd,
+			})
+		}
+	}
+
+	// Attach explicit Flag/Count/Action/Guard rule bindings to their machine
+	for _, bt := range bindTasks {
+		lidx := getLocalPat(bt.mid, bt.pid)
+		if bt.mid == MachineMain && len(bt.binding.guards) == 0 && len(bt.binding.actions) == 0 && len(perMachineBinds[bt.mid][lidx]) > 0 {
+			dst := &perMachineBinds[bt.mid][lidx][0]
+			if len(dst.guards) == 0 && len(dst.actions) == 0 {
+				dst.flags = append(dst.flags, bt.binding.flags...)
+				dst.slots = append(dst.slots, bt.binding.slots...)
+				if dst.primaryCat == 0 {
+					dst.primaryCat = bt.binding.primaryCat
+				}
+				continue
+			}
+		}
+		perMachineBinds[bt.mid][lidx] = append(perMachineBinds[bt.mid][lidx], bt.binding)
+	}
+
+	// Build AC DFA + Glushkov NFA table for each machine
+	for mid, ms := range b.machines {
+		cm := &machines[mid]
+		cm.id = ms.id
+		cm.name = ms.name
+		cm.onAnyByte = ms.onAnyByte
+		cm.onEOF = ms.onEOF
+		cm.localPatBinds = perMachineBinds[mid]
+		cm.localPatGlobal = perMachinePatOrder[mid]
+
+		var acItems []struct {
+			keyBytes []byte
+			entry    acOutEntry
+		}
+
+		for lidx, pid := range perMachinePatOrder[mid] {
+			pat := cs.patterns[pid]
+			// 1. Check pure literal decomposition
+			if lits, ok := extractPureLiterals(pat.Expr, pat.Flags); ok {
+				for _, lc := range lits {
+					acItems = append(acItems, struct {
+						keyBytes []byte
+						entry    acOutEntry
+					}{
+						keyBytes: lc.bytes,
+						entry: acOutEntry{
+							isGlushkov: false,
+							caseExact:  lc.caseExact,
+							litLen:     uint16(len(lc.bytes)),
+							targetIdx:  uint16(lidx),
+							rawBytes: func() []byte {
+								if lc.caseExact {
+									return lc.bytes
+								}
+								return nil
+							}(),
+						},
+					})
+				}
+				continue
+			}
+
+			// 2. Compile byte-level Glushkov NFA
+			gp, root, ok := compileGlushkovPattern(pat.Expr, pat.Flags, uint16(lidx))
+			if !ok {
+				canStreamNatively = false
+				failedPatID = pid
+				failedExpr = pat.Expr
+				break
+			}
+			gIdx := uint16(len(cm.glushkovs))
+			if prefs, prefOK := extractGlushkovPrefTriggers(root, &gp); prefOK {
+				gp.acTriggered = true
+				for _, pr := range prefs {
+					acItems = append(acItems, struct {
+						keyBytes []byte
+						entry    acOutEntry
+					}{
+						keyBytes: pr.litBytes,
+						entry: acOutEntry{
+							isGlushkov:    true,
+							caseExact:     pr.caseExact,
+							hasPreClass:   pr.hasPreClass,
+							instantAccept: pr.instantAccept,
+							hasCondAccept: pr.hasCondAccept,
+							canContinue:   pr.canContinue,
+							leadZW:        pr.leadZW,
+							nword:         uint8(gp.nword),
+							litLen:        uint16(len(pr.litBytes)),
+							targetIdx:     gIdx,
+							rawBytes: func() []byte {
+								if pr.caseExact {
+									return pr.litBytes
+								}
+								return nil
+							}(),
+							preClass:  pr.preClass,
+							initWords: pr.initWords,
+						},
+					})
+				}
+			} else {
+				// Dormant starter-byte wake-up (e.g. <\s*script or ['")`]...)
+				gp.acTriggered = false
+				var firstB [256]bool
+				if gp.single {
+					for b := 0; b < 256; b++ {
+						if (gp.reach1[b] & gp.first1) != 0 {
+							firstB[b] = true
+						}
+					}
+					for _, cf := range gp.condFirst {
+						cfBits := cf.bits[0]
+						for b := 0; b < 256; b++ {
+							if (gp.reach1[b] & cfBits) != 0 {
+								firstB[b] = true
+							}
+						}
+					}
+				} else {
+					for b := 0; b < 256; b++ {
+						base := b * gp.nword
+						hit := false
+						for w := 0; w < gp.nword; w++ {
+							if (gp.reachFlat[base+w] & gp.first[w]) != 0 {
+								hit = true
+								break
+							}
+						}
+						if !hit {
+							for _, cf := range gp.condFirst {
+								for w := 0; w < gp.nword; w++ {
+									if (gp.reachFlat[base+w] & cf.bits[w]) != 0 {
+										hit = true
+										break
+									}
+								}
+								if hit {
+									break
+								}
+							}
+						}
+						if hit {
+							firstB[b] = true
+						}
+					}
+				}
+				var emptyInit [8]uint64
+				if !gp.hasZW {
+					emptyInit = gp.first
+				}
+				nw := gp.nword
+				maxAllFirst := gp.first
+				for _, cf := range gp.condFirst {
+					orBits(&maxAllFirst, &cf.bits, nw)
+				}
+				for b := 0; b < 256; b++ {
+					if firstB[b] {
+						var maxInit [8]uint64
+						if gp.single {
+							maxInit[0] = maxAllFirst[0] & gp.reach1[b]
+						} else {
+							base := b * nw
+							for w := 0; w < nw; w++ {
+								maxInit[w] = maxAllFirst[w] & gp.reachFlat[base+w]
+							}
+						}
+						canAcc1 := false
+						for w := 0; w < nw; w++ {
+							if (maxInit[w] & gp.lastAny[w]) != 0 {
+								canAcc1 = true
+								break
+							}
+						}
+						if !canAcc1 && gp.hasZW {
+							for _, ca := range gp.condAccept {
+								for w := 0; w < nw; w++ {
+									if (maxInit[w] & ca.bits[w]) != 0 {
+										canAcc1 = true
+										break
+									}
+								}
+								if canAcc1 {
+									break
+								}
+							}
+						}
+						var nextValid [4]uint64
+						if !canAcc1 {
+							var maxNextPos [8]uint64
+							for w := 0; w < nw; w++ {
+								m := maxInit[w]
+								for m != 0 {
+									bit := bits.TrailingZeros64(m)
+									m &= m - 1
+									pos := w*64 + bit
+									orBits(&maxNextPos, &gp.follow[pos], nw)
+									if gp.hasZW && pos < len(gp.condFollow) {
+										for _, cf := range gp.condFollow[pos] {
+											orBits(&maxNextPos, &cf.bits, nw)
+										}
+									}
+								}
+							}
+							for b2 := 0; b2 < 256; b2++ {
+								if gp.single {
+									if (maxNextPos[0] & gp.reach1[b2]) != 0 {
+										nextValid[b2>>6] |= uint64(1) << (b2 & 63)
+									}
+								} else {
+									base2 := b2 * nw
+									for w := 0; w < nw; w++ {
+										if (maxNextPos[w] & gp.reachFlat[base2+w]) != 0 {
+											nextValid[b2>>6] |= uint64(1) << (b2 & 63)
+											break
+										}
+									}
+								}
+							}
+						}
+						cm.starterMask[b>>6] |= uint64(1) << (b & 63)
+						if canAcc1 {
+							cm.starterAccept1Mask[b>>6] |= uint64(1) << (b & 63)
+						} else {
+							for w := 0; w < 4; w++ {
+								cm.starterUnionNext[b][w] |= nextValid[w]
+							}
+						}
+						cm.starters[b] = append(cm.starters[b], starterTrigger{
+							gIdx:       gIdx,
+							initBits:   emptyInit,
+							hasZW:      gp.hasZW,
+							canAccept1: canAcc1,
+							nextValid:  nextValid,
+						})
+					}
+				}
+			}
+			cm.glushkovs = append(cm.glushkovs, gp)
+		}
+		if !canStreamNatively {
+			break
+		}
+
+		// Build per-machine SOI / TrimSOI / ExactTrim / SOL prefix-tree DFAs and TrimSuffixFlag AC entries.
+		if len(ms.prefixes) > 0 {
+			var rawSOIItems, trimSOIItems []trieBuildItem
+			exactMap := make(map[FlagID]uint8)
+			for _, pr := range ms.prefixes {
+				out := trieOutEntry{
+					exactTrim: pr.exactTrim,
+					hasFlag:   pr.hasFlag && !pr.exactTrim,
+					flag:      pr.flag,
+					fn:        pr.fn,
+				}
+				if pr.exactTrim {
+					eb, ok := exactMap[pr.flag]
+					if !ok {
+						if len(cm.exactFlagMap) >= MaxPendingFlags {
+							return nil, fmt.Errorf("ragel.Compile: machine %q exceeds MaxPendingFlags (%d) exactTrim rules", ms.name, MaxPendingFlags)
+						}
+						eb = uint8(len(cm.exactFlagMap))
+						cm.exactFlagMap = append(cm.exactFlagMap, pr.flag)
+						exactMap[pr.flag] = eb
+					}
+					out.exactBit = eb
+				}
+				for _, lit := range pr.lits {
+					if lit == "" {
+						continue
+					}
+					item := trieBuildItem{lit: lit, caseless: pr.caseless, out: out}
+					if pr.mode == PrefixTrimSOI || pr.exactTrim {
+						trimSOIItems = append(trimSOIItems, item)
+					} else {
+						rawSOIItems = append(rawSOIItems, item)
+					}
+				}
+			}
+			var errTrie error
+			if len(rawSOIItems) > 0 {
+				cm.rawSOITrie, errTrie = buildPureTrieDFA(rawSOIItems)
+				if errTrie != nil {
+					return nil, errTrie
+				}
+			}
+			if len(trimSOIItems) > 0 {
+				cm.trimSOITrie, errTrie = buildPureTrieDFA(trimSOIItems)
+				if errTrie != nil {
+					return nil, errTrie
+				}
+			}
+		}
+
+		if len(ms.lineStarts) > 0 {
+			var solStrictItems, solIndentItems []trieBuildItem
+			for _, ls := range ms.lineStarts {
+				out := trieOutEntry{
+					hasFlag: ls.hasFlag,
+					flag:    ls.flag,
+					fn:      ls.fn,
+				}
+				for _, lit := range ls.lits {
+					if lit == "" {
+						continue
+					}
+					item := trieBuildItem{lit: lit, caseless: ls.caseless, out: out}
+					if ls.allowLeadingWS {
+						solIndentItems = append(solIndentItems, item)
+					} else {
+						solStrictItems = append(solStrictItems, item)
+					}
+				}
+			}
+			var errTrie error
+			if len(solStrictItems) > 0 {
+				cm.solStrictTrie, errTrie = buildPureTrieDFA(solStrictItems)
+				if errTrie != nil {
+					return nil, errTrie
+				}
+			}
+			if len(solIndentItems) > 0 {
+				cm.solIndentTrie, errTrie = buildPureTrieDFA(solIndentItems)
+				if errTrie != nil {
+					return nil, errTrie
+				}
+			}
+		}
+
+		if len(ms.suffixes) > 0 {
+			suffixMap := make(map[FlagID]uint8)
+			for _, sr := range ms.suffixes {
+				sb, ok := suffixMap[sr.flag]
+				if !ok {
+					if len(cm.suffixFlagMap) >= MaxPendingFlags {
+						return nil, fmt.Errorf("ragel.Compile: machine %q exceeds MaxPendingFlags (%d) trimSuffix rules", ms.name, MaxPendingFlags)
+					}
+					sb = uint8(len(cm.suffixFlagMap))
+					cm.suffixFlagMap = append(cm.suffixFlagMap, sr.flag)
+					suffixMap[sr.flag] = sb
+				}
+				for _, lit := range sr.lits {
+					if lit == "" {
+						continue
+					}
+					kb := []byte(lit)
+					var rawB []byte
+					if !sr.caseless {
+						rawB = kb
+					}
+					cm.hasTrimSuffixes = true
+					acItems = append(acItems, struct {
+						keyBytes []byte
+						entry    acOutEntry
+					}{
+						keyBytes: kb,
+						entry: acOutEntry{
+							isTrimSuffix: true,
+							caseExact:    !sr.caseless,
+							suffixBit:    sb,
+							litLen:       uint16(len(kb)),
+							rawBytes:     rawB,
+						},
+					})
+				}
+			}
+		}
+
+		cm.ac = buildACDFA(acItems)
+		if len(cm.glushkovs) > maxGlushkov {
+			maxGlushkov = len(cm.glushkovs)
+		}
+	}
+
+	if !canStreamNatively {
+		if hasExtraStreamFeatures {
+			return nil, fmt.Errorf("ragel.Compile: pattern %d (%q) exceeds streaming Glushkov bounds while sub-machines/actions are active", failedPatID, failedExpr)
+		}
+		// Fallback to legacy minirehs.Compile (e.g. PCRE2 lookaround/backref or >512 byte positions)
+		compileOpts := make([]minirehs.Option, 0, len(opts)+2)
+		compileOpts = append(compileOpts, minirehs.WithBackend(minirehs.BackendMVS))
+		compileOpts = append(compileOpts, opts...)
+		compileOpts = append(compileOpts, minirehs.WithReportLocation(true))
+
+		db, err := minirehs.Compile(cs.patterns, compileOpts...)
+		if err != nil {
+			return nil, err
+		}
+		return &Program{
+			db:             db,
+			numPatterns:    numPats,
+			numChains:      numChains,
+			chainNames:     chainNames,
+			chainGroups:    chainGroups,
+			totalSteps:     totalSteps,
+			invTotalSteps:  invTotalSteps,
+			chainStepBase:  chainStepBase,
+			totalStepSlots: totalSlots,
+			chainOptMask:   chainOptMask,
+			patMeta:        cs.metas,
+			entryTable:     entryTable,
+			advanceTable:   advanceTable,
+		}, nil
+	}
+
+	prodDFAs, standaloneDFAs, dfaAutoStartMask, standaloneAutoMask, dfaToStandalone, prodOfDFA, prodSlotOfDFA := compileParallelAndProductDFAs(b.parallelDFAs)
+
+	subFactories := make([]func() TrackState, len(b.trackStateSpecs))
+	var subAutoStartMask uint64
+	for i, spec := range b.trackStateSpecs {
+		subFactories[i] = spec.factory
+		if spec.autoStart {
+			subAutoStartMask |= uint64(1) << i
+		}
+	}
+
+	// Build DatabaseInfo symmetrically for native Go-streaming Program
+	info := minirehs.DatabaseInfo{
+		Backend:     minirehs.BackendMVS,
+		Tier:        2,
+		SIMD:        true,
+		NumPatterns: numPats,
+		Reports:     make([]minirehs.PatternReport, numPats),
+	}
+	for i, pat := range cs.patterns {
+		pFlags := syntax.Perl
+		if pat.Flags&minirehs.FlagCaseless != 0 {
+			pFlags |= syntax.FoldCase
+		}
+		hasLit := false
+		if raw, ok := unescapeQuoteMetaLiteral(pat.Expr); ok {
+			hasLit = len(raw) >= 2
+		} else if re, err := syntax.Parse(pat.Expr, pFlags); err == nil {
+			hasLit = minRequiredLiteralBytes(re.Simplify()) >= 2 ||
+				(strings.IndexAny(pat.Expr, "?*+|[\\") < 0 && len(pat.Expr) >= 1)
+		}
+		disp := "primary"
+		if !hasLit {
+			disp = "always-on"
+			info.NumAlwaysOn++
+		}
+		info.Reports[i] = minirehs.PatternReport{
+			ID:          pat.ID,
+			Disposition: disp,
+			HasLiteral:  hasLit,
+		}
+	}
+
+	prog := &Program{
+		info:               info,
+		machines:           machines,
+		maxGlushkov:        maxGlushkov,
+		numFlags:           b.numFlags,
+		numSlots:           b.numSlots,
+		numRegs:            b.numRegs,
+		numPatterns:        numPats,
+		numChains:          numChains,
+		chainNames:         chainNames,
+		chainGroups:        chainGroups,
+		totalSteps:         totalSteps,
+		invTotalSteps:      invTotalSteps,
+		chainStepBase:      chainStepBase,
+		totalStepSlots:     totalSlots,
+		chainOptMask:       chainOptMask,
+		modules:            append([]string(nil), b.modules...),
+		numParallelDFAs:    len(b.parallelDFAs),
+		dfaAutoStartMask:   dfaAutoStartMask,
+		standaloneAutoMask: standaloneAutoMask,
+		prodDFAs:           prodDFAs,
+		standaloneDFAs:     standaloneDFAs,
+		dfaToStandalone:    dfaToStandalone,
+		prodOfDFA:          prodOfDFA,
+		prodSlotOfDFA:      prodSlotOfDFA,
+		numSubMachines:     len(b.trackStateSpecs),
+		subAutoStartMask:   subAutoStartMask,
+		subFactories:       subFactories,
+		patMeta:            cs.metas,
+		entryTable:         entryTable,
+		advanceTable:       advanceTable,
+	}
+	prog.initC99Fast()
+	return prog, nil
+}
+
+// compileExprInto helper wrapper just to keep local string check quiet if unused
+var _ = strings.IndexAny

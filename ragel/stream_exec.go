@@ -1,0 +1,2959 @@
+package ragel
+
+import (
+	"bytes"
+	"math/bits"
+
+	"github.com/yaklang/minirehs"
+)
+
+var morphByteLUT [256]uint8
+
+func init() {
+	for c := 'a'; c <= 'z'; c++ {
+		morphByteLUT[c] = 1
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		morphByteLUT[c] = 2
+	}
+	morphByteLUT['('] = 3
+	morphByteLUT[')'] = 4
+	morphByteLUT['['] = 5
+	morphByteLUT[']'] = 6
+	morphByteLUT['{'] = 7
+	morphByteLUT['}'] = 8
+	morphByteLUT['\''] = 9
+	morphByteLUT['"'] = 9
+	morphByteLUT['`'] = 9
+}
+
+type callFrame struct {
+	machine MachineID
+	acState int
+}
+
+type glushkovRunner struct {
+	gIdx  uint16
+	nword uint8
+	start int32
+	state [8]uint64
+}
+
+type trackRuntime struct {
+	prog       *Program
+	ctx        ContextFlag
+	curMachine MachineID
+	callTop    int
+	callStack  [MaxCallStack]callFrame
+
+	flags    [FlagWords]uint64
+	unfFlags [FlagWords]uint64
+	slots    [MaxSlots]int32
+	regs     [MaxRegs]int32
+
+	prodStates     []uint16
+	activeProdMask uint64
+
+	dfaStates      [MaxParallelDFAs]DFAState
+	activeDFAMask  uint64
+	dfaEnteredMask uint64
+
+	subs           []TrackState
+	activeSubMask  uint64
+	subEnteredMask uint64
+
+	rawSOIState    uint16
+	trimSOIState   uint16
+	inLeadTrim     bool
+	trimStartIdx   int
+	solStrictState uint16
+	solStrictStart int
+	solIndentState uint16
+	solIndentStart int
+	inLineIndent   bool
+
+	hasPendingTrim     bool
+	pendingExactFlags  [PendingFlagWords]uint64
+	pendingExactUnf    [PendingFlagWords]uint64
+	pendingSuffixFlags [PendingFlagWords]uint64
+	pendingSuffixUnf   [PendingFlagWords]uint64
+
+	stepLastTo      []int32
+	stepUnfencedTo  []int32
+	stepUnfStart    []int32
+	maxStepReached  []uint8
+	maxUnfencedStep []uint8
+	lastHitEnd      []int32
+	lastUnfencedEnd []int32
+
+	chainHits        []uint16
+	unfencedHits     []uint16
+	fencedHits       []uint16
+	chainDepth       []float32
+	unfencedDepth    []float32
+	unfencedSpanFrom []int32
+	unfencedSpanTo   []int32
+
+	catHits           [MaxCategories]uint16
+	bigram            [MaxCategories][MaxCategories]uint16
+	totalFenceToggles uint16
+	hasPrevCat        bool
+	prevCat           CategoryID
+	prevCatFrom       int32
+
+	acState int
+	runners []glushkovRunner
+
+	initialized    bool
+	dirtyFlagWords uint32
+	dirtySlotMask  [2]uint64
+	dirtyRegMask   [2]uint64
+	dirtyChainMask uint64
+	dirtyCatMask   uint16
+	dirtyBigramRow uint16
+}
+
+func (tr *trackRuntime) dfaStateOf(id DFAID) DFAState {
+	if int(id) >= MaxParallelDFAs {
+		return DeadDFAState
+	}
+	if tr.prog != nil {
+		if pi := tr.prog.prodOfDFA[id]; pi >= 0 && int(pi) < len(tr.prodStates) && int(pi) < len(tr.prog.prodDFAs) {
+			ps := tr.prodStates[pi]
+			prod := &tr.prog.prodDFAs[pi]
+			k := len(prod.compIDs)
+			slot := int(tr.prog.prodSlotOfDFA[id])
+			idx := int(ps)*k + slot
+			if idx >= 0 && idx < len(prod.stateTuple) {
+				return prod.stateTuple[idx]
+			}
+		}
+	}
+	return tr.dfaStates[id]
+}
+
+func (tr *trackRuntime) clearPendingTrim() {
+	tr.hasPendingTrim = false
+	tr.pendingExactFlags = [PendingFlagWords]uint64{}
+	tr.pendingExactUnf = [PendingFlagWords]uint64{}
+	tr.pendingSuffixFlags = [PendingFlagWords]uint64{}
+	tr.pendingSuffixUnf = [PendingFlagWords]uint64{}
+}
+
+func (tr *trackRuntime) init(nc, ns int, p *Program) {
+	tr.prog = p
+	tr.stepLastTo = make([]int32, ns)
+	tr.stepUnfencedTo = make([]int32, ns)
+	tr.stepUnfStart = make([]int32, ns)
+	tr.maxStepReached = make([]uint8, nc)
+	tr.maxUnfencedStep = make([]uint8, nc)
+	tr.lastHitEnd = make([]int32, nc)
+	tr.lastUnfencedEnd = make([]int32, nc)
+	tr.chainHits = make([]uint16, nc)
+	tr.unfencedHits = make([]uint16, nc)
+	tr.fencedHits = make([]uint16, nc)
+	tr.chainDepth = make([]float32, nc)
+	tr.unfencedDepth = make([]float32, nc)
+	tr.unfencedSpanFrom = make([]int32, nc)
+	tr.unfencedSpanTo = make([]int32, nc)
+	tr.runners = make([]glushkovRunner, 0, 128)
+	if p != nil {
+		if len(p.prodDFAs) > 0 {
+			tr.prodStates = make([]uint16, len(p.prodDFAs))
+		}
+		if len(p.subFactories) > 0 {
+			tr.subs = make([]TrackState, len(p.subFactories))
+			for i, fn := range p.subFactories {
+				if fn != nil {
+					tr.subs[i] = fn()
+				}
+			}
+		}
+	}
+}
+
+func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipSubMask uint64) {
+	tr.prog = p
+	tr.ctx = initCtx
+	tr.curMachine = MachineMain
+	tr.callTop = 0
+
+	if !tr.initialized {
+		tr.initialized = true
+		tr.flags = [FlagWords]uint64{}
+		tr.unfFlags = [FlagWords]uint64{}
+		tr.slots = [MaxSlots]int32{}
+		if p != nil && p.numRegs > 0 {
+			for i := 0; i < p.numRegs; i++ {
+				tr.regs[i] = 0
+			}
+		}
+		for i := 0; i < ns; i++ {
+			tr.stepLastTo[i] = -1
+			tr.stepUnfencedTo[i] = -1
+			tr.stepUnfStart[i] = -1
+		}
+		for i := 0; i < nc; i++ {
+			tr.maxStepReached[i] = 0
+			tr.maxUnfencedStep[i] = 0
+			tr.lastHitEnd[i] = -1
+			tr.lastUnfencedEnd[i] = -1
+			tr.chainHits[i] = 0
+			tr.unfencedHits[i] = 0
+			tr.fencedHits[i] = 0
+			tr.chainDepth[i] = 0
+			tr.unfencedDepth[i] = 0
+			tr.unfencedSpanFrom[i] = -1
+			tr.unfencedSpanTo[i] = -1
+		}
+		tr.catHits = [MaxCategories]uint16{}
+		tr.bigram = [MaxCategories][MaxCategories]uint16{}
+	} else {
+		if fw := tr.dirtyFlagWords; fw != 0 {
+			for fw != 0 {
+				w := bits.TrailingZeros32(fw)
+				fw &= fw - 1
+				tr.flags[w] = 0
+				tr.unfFlags[w] = 0
+			}
+			tr.dirtyFlagWords = 0
+		}
+		for w := 0; w < 2; w++ {
+			if sm := tr.dirtySlotMask[w]; sm != 0 {
+				base := w * 64
+				for sm != 0 {
+					bit := bits.TrailingZeros64(sm)
+					sm &= sm - 1
+					tr.slots[base+bit] = 0
+				}
+				tr.dirtySlotMask[w] = 0
+			}
+			if rm := tr.dirtyRegMask[w]; rm != 0 {
+				base := w * 64
+				for rm != 0 {
+					bit := bits.TrailingZeros64(rm)
+					rm &= rm - 1
+					tr.regs[base+bit] = 0
+				}
+				tr.dirtyRegMask[w] = 0
+			}
+		}
+		if nc <= 64 {
+			if cm := tr.dirtyChainMask; cm != 0 {
+				for cm != 0 {
+					cid := bits.TrailingZeros64(cm)
+					cm &= cm - 1
+					base := int(p.chainStepBase[cid])
+					L := int(p.totalSteps[cid])
+					for k := 0; k < L; k++ {
+						tr.stepLastTo[base+k] = -1
+						tr.stepUnfencedTo[base+k] = -1
+						tr.stepUnfStart[base+k] = -1
+					}
+					tr.maxStepReached[cid] = 0
+					tr.maxUnfencedStep[cid] = 0
+					tr.lastHitEnd[cid] = -1
+					tr.lastUnfencedEnd[cid] = -1
+					tr.chainHits[cid] = 0
+					tr.unfencedHits[cid] = 0
+					tr.fencedHits[cid] = 0
+					tr.chainDepth[cid] = 0
+					tr.unfencedDepth[cid] = 0
+					tr.unfencedSpanFrom[cid] = -1
+					tr.unfencedSpanTo[cid] = -1
+				}
+				tr.dirtyChainMask = 0
+			}
+		} else {
+			for i := 0; i < ns; i++ {
+				tr.stepLastTo[i] = -1
+				tr.stepUnfencedTo[i] = -1
+				tr.stepUnfStart[i] = -1
+			}
+			for i := 0; i < nc; i++ {
+				tr.maxStepReached[i] = 0
+				tr.maxUnfencedStep[i] = 0
+				tr.lastHitEnd[i] = -1
+				tr.lastUnfencedEnd[i] = -1
+				tr.chainHits[i] = 0
+				tr.unfencedHits[i] = 0
+				tr.fencedHits[i] = 0
+				tr.chainDepth[i] = 0
+				tr.unfencedDepth[i] = 0
+				tr.unfencedSpanFrom[i] = -1
+				tr.unfencedSpanTo[i] = -1
+			}
+			tr.dirtyChainMask = 0
+		}
+		if catM := tr.dirtyCatMask; catM != 0 {
+			for catM != 0 {
+				c := bits.TrailingZeros16(catM)
+				catM &= catM - 1
+				tr.catHits[c] = 0
+			}
+			tr.dirtyCatMask = 0
+		}
+		if rowM := tr.dirtyBigramRow; rowM != 0 {
+			for rowM != 0 {
+				r := bits.TrailingZeros16(rowM)
+				rowM &= rowM - 1
+				tr.bigram[r] = [MaxCategories]uint16{}
+			}
+			tr.dirtyBigramRow = 0
+		}
+	}
+
+	for i := range tr.prodStates {
+		tr.prodStates[i] = 0
+	}
+	if p != nil && len(p.prodDFAs) > 0 {
+		if len(p.prodDFAs) == 64 {
+			tr.activeProdMask = ^uint64(0)
+		} else {
+			tr.activeProdMask = (uint64(1) << len(p.prodDFAs)) - 1
+		}
+	} else {
+		tr.activeProdMask = 0
+	}
+	if p != nil && p.numParallelDFAs > 0 {
+		for i := 0; i < p.numParallelDFAs; i++ {
+			tr.dfaStates[i] = DFAStart
+		}
+		tr.activeDFAMask = p.standaloneAutoMask
+		tr.dfaEnteredMask = p.dfaAutoStartMask
+	} else {
+		tr.activeDFAMask = 0
+		tr.dfaEnteredMask = 0
+	}
+	if p != nil && len(tr.subs) > 0 {
+		autoSubs := p.subAutoStartMask &^ skipSubMask
+		m := autoSubs
+		for m != 0 {
+			bit := bits.TrailingZeros64(m)
+			m &= m - 1
+			if tr.subs[bit] != nil {
+				tr.subs[bit].Reset()
+			}
+		}
+		tr.activeSubMask = autoSubs
+		tr.subEnteredMask = autoSubs
+	} else {
+		tr.activeSubMask = 0
+		tr.subEnteredMask = 0
+	}
+	if p != nil && len(p.machines) > 0 {
+		cm0 := &p.machines[0]
+		if cm0.rawSOITrie.enabled {
+			tr.rawSOIState = 0
+		} else {
+			tr.rawSOIState = uint16(DeadDFAState)
+		}
+		if cm0.trimSOITrie.enabled {
+			tr.trimSOIState = 0
+			tr.inLeadTrim = true
+		} else {
+			tr.trimSOIState = uint16(DeadDFAState)
+			tr.inLeadTrim = false
+		}
+		if cm0.solStrictTrie.enabled {
+			tr.solStrictState = 0
+		} else {
+			tr.solStrictState = uint16(DeadDFAState)
+		}
+		if cm0.solIndentTrie.enabled {
+			tr.solIndentState = 0
+			tr.inLineIndent = true
+		} else {
+			tr.solIndentState = uint16(DeadDFAState)
+			tr.inLineIndent = false
+		}
+	} else {
+		tr.rawSOIState = uint16(DeadDFAState)
+		tr.trimSOIState = uint16(DeadDFAState)
+		tr.solStrictState = uint16(DeadDFAState)
+		tr.solIndentState = uint16(DeadDFAState)
+		tr.inLeadTrim = false
+		tr.inLineIndent = false
+	}
+	tr.trimStartIdx = 0
+	tr.solStrictStart = 0
+	tr.solIndentStart = 0
+	if tr.hasPendingTrim {
+		tr.clearPendingTrim()
+	}
+	tr.totalFenceToggles = 0
+	tr.hasPrevCat = false
+	tr.prevCat = 0
+	tr.prevCatFrom = -1
+	tr.acState = 0
+	tr.runners = tr.runners[:0]
+}
+
+// ==================== Zero-Width Boundaries & Match Guards ====================
+
+func computeZWFlags(buf []byte, boundary int) uint8 {
+	n := len(buf)
+	var m uint8
+	if boundary == 0 {
+		m |= zwBeginText | zwBeginLine
+	} else if buf[boundary-1] == '\n' {
+		m |= zwBeginLine
+	}
+	if boundary == n {
+		m |= zwEndText | zwEndLine
+	} else if buf[boundary] == '\n' {
+		m |= zwEndLine
+	}
+	leftWord := boundary > 0 && isWordByteASCII(buf[boundary-1])
+	rightWord := boundary < n && isWordByteASCII(buf[boundary])
+	if leftWord != rightWord {
+		m |= zwWordBound
+	} else {
+		m |= zwNoWordBnd
+	}
+	return m
+}
+
+func isAtLineStartBuf(buf []byte, i int) bool {
+	if i <= 0 {
+		return true
+	}
+	prev := buf[i-1]
+	if prev == '\n' || prev == '\r' || prev == '\t' {
+		return true
+	}
+	if prev == ' ' && i >= 2 {
+		p2 := buf[i-2]
+		return p2 == ' ' || p2 == '\n' || p2 == '\t'
+	}
+	return false
+}
+
+func evalGuardNotEntitySemicolon(buf []byte, mFrom int) bool {
+	if mFrom < 0 || mFrom >= len(buf) || buf[mFrom] != ';' {
+		return true
+	}
+	lo := mFrom - 9
+	if lo < 0 {
+		lo = 0
+	}
+	for k := mFrom - 1; k >= lo; k-- {
+		c := buf[k]
+		if c == '&' {
+			// Match prefixes like &#34;, &#x3c;, &quot;, &lt;, etc. (at least 2 chars between '&' and ';')
+			return mFrom-k < 3
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '#') {
+			return true
+		}
+	}
+	return true
+}
+
+func evalGuards(guards []guardSpec, buf []byte, regs *[MaxRegs]int32, mFrom, mTo int) bool {
+	for i := 0; i < len(guards); i++ {
+		g := &guards[i]
+		switch g.kind {
+		case guardLineStart:
+			if !isAtLineStartBuf(buf, mFrom) {
+				return false
+			}
+		case guardNewlineStart:
+			if mFrom > 0 && buf[mFrom-1] != '\n' {
+				return false
+			}
+		case guardExactLineStart:
+			if mFrom > 0 && buf[mFrom-1] != '\n' && buf[mFrom-1] != '\r' {
+				return false
+			}
+		case guardPrevNot:
+			if mFrom > 0 && buf[mFrom-1] == g.argByte {
+				return false
+			}
+		case guardNextNot:
+			if mTo < len(buf) && buf[mTo] == g.argByte {
+				return false
+			}
+		case guardNotEntitySemicolon:
+			if !evalGuardNotEntitySemicolon(buf, mFrom) {
+				return false
+			}
+		case guardPrevInSet:
+			if mFrom <= 0 {
+				return false
+			}
+			pb := buf[mFrom-1]
+			if (g.argMask[pb>>6] & (uint64(1) << (pb & 63))) == 0 {
+				return false
+			}
+		case guardNextInSet:
+			if mTo >= len(buf) {
+				return false
+			}
+			nb := buf[mTo]
+			if (g.argMask[nb>>6] & (uint64(1) << (nb & 63))) == 0 {
+				return false
+			}
+		case guardPrevBoundary:
+			if mFrom > 0 {
+				pb := buf[mFrom-1]
+				if (g.argMask[pb>>6] & (uint64(1) << (pb & 63))) == 0 {
+					return false
+				}
+			}
+		case guardNextBoundary:
+			if mTo < len(buf) {
+				nb := buf[mTo]
+				if (g.argMask[nb>>6] & (uint64(1) << (nb & 63))) == 0 {
+					return false
+				}
+			}
+		case guardOffsetBelowReg:
+			lim := int(g.argLimit)
+			if int(g.argReg) < MaxRegs && regs != nil && regs[g.argReg] > 0 {
+				lim = int(regs[g.argReg])
+			}
+			if mFrom >= lim {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// ==================== Streaming DFA + Glushkov Match Firing ====================
+
+func (p *Program) fireLocalPattern(
+	sc *Scratch,
+	tr *trackRuntime,
+	trackKind TrackKind,
+	raw []byte,
+	trackBuf []byte,
+	cm *compiledMachine,
+	localPatIdx uint16,
+	mFrom, mTo int,
+	rawFrom, rawTo int,
+) (jmpOp uint8, jmpTarget MachineID, hold bool) {
+	binds := cm.localPatBinds[localPatIdx]
+	if len(binds) == 0 {
+		return jmpNone, 0, false
+	}
+
+	mFrom32 := int32(mFrom)
+	mTo32 := int32(mTo)
+	var curB byte
+	if mTo > 0 && mTo <= len(trackBuf) {
+		curB = trackBuf[mTo-1]
+	}
+
+	for bi := 0; bi < len(binds); bi++ {
+		b := &binds[bi]
+		if len(b.guards) > 0 && !evalGuards(b.guards, trackBuf, &tr.regs, mFrom, mTo) {
+			continue
+		}
+
+		// Execute user Ragel ActionFunc callbacks (supports Lookaround, SetFlag/AddSlot, Veto, FGoto/FCall/FRet/FHold)
+		if len(b.actions) > 0 {
+			sc.actx = ActionCtx{
+				sc:        sc,
+				tr:        tr,
+				trackKind: trackKind,
+				raw:       raw,
+				trackBuf:  trackBuf,
+				curByte:   curB,
+				mFrom:     mFrom,
+				mTo:       mTo,
+				rawFrom:   rawFrom,
+				rawTo:     rawTo,
+			}
+			for ai := 0; ai < len(b.actions); ai++ {
+				b.actions[ai](&sc.actx)
+				if sc.actx.vetoed || sc.actx.jmpOp != jmpNone {
+					break
+				}
+			}
+			if sc.actx.vetoed {
+				if sc.actx.jmpOp != jmpNone {
+					return sc.actx.jmpOp, sc.actx.jmpTarget, sc.actx.hold
+				}
+				continue
+			}
+			if sc.actx.jmpOp != jmpNone {
+				// Apply remaining automatic effects before transitioning unless suppressed; in standard Ragel,
+				// auto Mark/Count/Gate apply and then transition takes effect.
+				p.applyBindingEffects(tr, b, mFrom32, mTo32)
+				return sc.actx.jmpOp, sc.actx.jmpTarget, sc.actx.hold
+			}
+		}
+
+		p.applyBindingEffects(tr, b, mFrom32, mTo32)
+	}
+	return jmpNone, 0, false
+}
+
+func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mTo int32) {
+	// 1. ContextFlag Gate transitions
+	if b.gOp != gateNone {
+		switch b.gOp {
+		case gateToggle:
+			tr.ctx ^= b.gFlag
+			if b.gFlag&CtxCodeFenceMask != 0 {
+				tr.totalFenceToggles++
+			}
+		case gateEnter:
+			if tr.ctx&b.gFlag == 0 {
+				tr.ctx |= b.gFlag
+				if b.gFlag&CtxCodeFenceMask != 0 {
+					tr.totalFenceToggles++
+				}
+			}
+		case gateExit:
+			if tr.ctx&b.gFlag != 0 {
+				tr.ctx &^= b.gFlag
+				if b.gFlag&CtxCodeFenceMask != 0 {
+					tr.totalFenceToggles++
+				}
+			}
+		}
+	}
+
+	isFenced := (tr.ctx & CtxCodeFenceMask) != 0
+
+	// 2. Compiled FlagIDs & SlotIDs
+	for _, f := range b.flags {
+		if int(f) < MaxFlags {
+			w := f >> 6
+			bit := uint64(1) << (f & 63)
+			tr.flags[w] |= bit
+			if !isFenced {
+				tr.unfFlags[w] |= bit
+			}
+			tr.dirtyFlagWords |= uint32(1) << w
+		}
+	}
+	for _, sd := range b.slots {
+		if int(sd.slot) < MaxSlots {
+			tr.slots[sd.slot] += sd.delta
+			tr.dirtySlotMask[sd.slot>>6] |= uint64(1) << (sd.slot & 63)
+		}
+	}
+
+	// 3. 1st-order Category hits & 2nd-order Bigram matrix
+	if b.primaryCat > 0 {
+		cat := CategoryID(b.primaryCat - 1)
+		if int(mFrom) != int(tr.prevCatFrom) || !tr.hasPrevCat || cat != tr.prevCat {
+			if tr.catHits[cat] < 0xffff {
+				tr.catHits[cat]++
+			}
+			tr.dirtyCatMask |= uint16(1) << cat
+			if tr.hasPrevCat {
+				if tr.bigram[tr.prevCat][cat] < 0xffff {
+					tr.bigram[tr.prevCat][cat]++
+				}
+				tr.dirtyBigramRow |= uint16(1) << tr.prevCat
+			}
+			tr.prevCat = cat
+			tr.prevCatFrom = mFrom
+			tr.hasPrevCat = true
+		}
+	}
+
+	// 4. Advance active multi-step chains
+	for aIdx := b.advanceStart; aIdx < b.advanceEnd; aIdx++ {
+		adv := p.advanceTable[aIdx]
+		cid := int(adv.chainID)
+		base := int(p.chainStepBase[cid])
+		k := int(adv.stepIdx)
+		L := int(p.totalSteps[cid])
+		optMask := p.chainOptMask[cid]
+
+		prevTo := tr.stepLastTo[base+k-1]
+		if prevTo >= 0 {
+			gap := mFrom - prevTo
+			if gap >= -1 && mTo > prevTo && (adv.maxGap <= 0 || gap <= adv.maxGap) {
+				if cid < 64 {
+					tr.dirtyChainMask |= uint64(1) << cid
+				}
+				reachK := propagateOptionalSteps(tr.stepLastTo, base, k, L, optMask, mTo)
+				if uint8(reachK+1) > tr.maxStepReached[cid] {
+					tr.maxStepReached[cid] = uint8(reachK + 1)
+				}
+				if reachK+1 == L && mTo > tr.lastHitEnd[cid] {
+					tr.lastHitEnd[cid] = mTo
+					if tr.chainHits[cid] < 0xffff {
+						tr.chainHits[cid]++
+					}
+					if isFenced && tr.fencedHits[cid] < 0xffff {
+						tr.fencedHits[cid]++
+					}
+				}
+			}
+		}
+
+		if !isFenced {
+			prevUTo := tr.stepUnfencedTo[base+k-1]
+			if prevUTo >= 0 {
+				gapU := mFrom - prevUTo
+				if gapU >= -1 && mTo > prevUTo && (adv.maxGap <= 0 || gapU <= adv.maxGap) {
+					if cid < 64 {
+						tr.dirtyChainMask |= uint64(1) << cid
+					}
+					origStart := tr.stepUnfStart[base+k-1]
+					if origStart < 0 {
+						origStart = mFrom
+					}
+					reachUK := propagateOptionalStepsWithStart(tr.stepUnfencedTo, tr.stepUnfStart, base, k, L, optMask, mTo, origStart)
+					if uint8(reachUK+1) >= tr.maxUnfencedStep[cid] {
+						if uint8(reachUK+1) > tr.maxUnfencedStep[cid] || tr.unfencedSpanFrom[cid] < 0 {
+							tr.unfencedSpanFrom[cid] = origStart
+							tr.unfencedSpanTo[cid] = mTo
+						}
+						tr.maxUnfencedStep[cid] = uint8(reachUK + 1)
+					}
+					if reachUK+1 == L && mTo > tr.lastUnfencedEnd[cid] {
+						tr.lastUnfencedEnd[cid] = mTo
+						tr.unfencedSpanFrom[cid] = origStart
+						tr.unfencedSpanTo[cid] = mTo
+						if tr.unfencedHits[cid] < 0xffff {
+							tr.unfencedHits[cid]++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 5. Shared entry triggers (step 0)
+	for eIdx := b.entryStart; eIdx < b.entryEnd; eIdx++ {
+		cid := int(p.entryTable[eIdx].chainID)
+		base := int(p.chainStepBase[cid])
+		L := int(p.totalSteps[cid])
+		optMask := p.chainOptMask[cid]
+		if cid < 64 {
+			tr.dirtyChainMask |= uint64(1) << cid
+		}
+
+		reach0 := propagateOptionalSteps(tr.stepLastTo, base, 0, L, optMask, mTo)
+		if uint8(reach0+1) > tr.maxStepReached[cid] {
+			tr.maxStepReached[cid] = uint8(reach0 + 1)
+		}
+		if reach0+1 == L && mTo > tr.lastHitEnd[cid] {
+			tr.lastHitEnd[cid] = mTo
+			if tr.chainHits[cid] < 0xffff {
+				tr.chainHits[cid]++
+			}
+			if isFenced && tr.fencedHits[cid] < 0xffff {
+				tr.fencedHits[cid]++
+			}
+		}
+
+		if !isFenced {
+			reachU0 := propagateOptionalStepsWithStart(tr.stepUnfencedTo, tr.stepUnfStart, base, 0, L, optMask, mTo, mFrom)
+			if uint8(reachU0+1) > tr.maxUnfencedStep[cid] {
+				tr.maxUnfencedStep[cid] = uint8(reachU0 + 1)
+				tr.unfencedSpanFrom[cid] = mFrom
+				tr.unfencedSpanTo[cid] = mTo
+			}
+			if reachU0+1 == L && mTo > tr.lastUnfencedEnd[cid] {
+				tr.lastUnfencedEnd[cid] = mTo
+				tr.unfencedSpanFrom[cid] = mFrom
+				tr.unfencedSpanTo[cid] = mTo
+				if tr.unfencedHits[cid] < 0xffff {
+					tr.unfencedHits[cid]++
+				}
+			}
+		}
+	}
+}
+
+func spawnGlushkovRunner(tr *trackRuntime, gIdx uint16, nword uint8, start int32, state [8]uint64) {
+	sameG := 0
+	oldestSameIdx := -1
+	for i := 0; i < len(tr.runners); i++ {
+		r := &tr.runners[i]
+		if r.gIdx == gIdx {
+			if r.start == start {
+				for w := 0; w < int(nword); w++ {
+					r.state[w] |= state[w]
+				}
+				return
+			}
+			if oldestSameIdx < 0 {
+				oldestSameIdx = i
+			}
+			sameG++
+		}
+	}
+	if sameG >= 6 && oldestSameIdx >= 0 {
+		// Merge excess concurrent runners of identical pattern to bound work O(1) against ReDoS
+		r := &tr.runners[oldestSameIdx]
+		for w := 0; w < int(nword); w++ {
+			r.state[w] |= state[w]
+		}
+		return
+	}
+	nr := glushkovRunner{
+		gIdx:  gIdx,
+		nword: nword,
+		start: start,
+		state: state,
+	}
+	if len(tr.runners) < cap(tr.runners) {
+		tr.runners = append(tr.runners, nr)
+		return
+	}
+	if oldestSameIdx >= 0 {
+		tr.runners[oldestSameIdx] = nr
+	} else {
+		tr.runners[0] = nr
+	}
+}
+
+func applyMachineJump(tr *trackRuntime, jmpOp uint8, jmpTarget MachineID, numMachines int) {
+	switch jmpOp {
+	case jmpGoto:
+		if int(jmpTarget) < numMachines {
+			tr.curMachine = jmpTarget
+			tr.acState = 0
+			tr.runners = tr.runners[:0]
+			tr.rawSOIState = uint16(DeadDFAState)
+			tr.trimSOIState = uint16(DeadDFAState)
+			tr.solStrictState = uint16(DeadDFAState)
+			tr.solIndentState = uint16(DeadDFAState)
+			tr.inLeadTrim = false
+			tr.inLineIndent = false
+			if tr.hasPendingTrim {
+				tr.clearPendingTrim()
+			}
+		}
+	case jmpCall:
+		if int(jmpTarget) < numMachines {
+			if tr.callTop < MaxCallStack {
+				tr.callStack[tr.callTop] = callFrame{
+					machine: tr.curMachine,
+					acState: tr.acState,
+				}
+				tr.callTop++
+			}
+			tr.curMachine = jmpTarget
+			tr.acState = 0
+			tr.runners = tr.runners[:0]
+			tr.rawSOIState = uint16(DeadDFAState)
+			tr.trimSOIState = uint16(DeadDFAState)
+			tr.solStrictState = uint16(DeadDFAState)
+			tr.solIndentState = uint16(DeadDFAState)
+			tr.inLeadTrim = false
+			tr.inLineIndent = false
+			if tr.hasPendingTrim {
+				tr.clearPendingTrim()
+			}
+		}
+	case jmpRet:
+		if tr.callTop > 0 {
+			tr.callTop--
+			fr := tr.callStack[tr.callTop]
+			tr.curMachine = fr.machine
+			tr.acState = fr.acState
+			tr.runners = tr.runners[:0]
+			tr.rawSOIState = uint16(DeadDFAState)
+			tr.trimSOIState = uint16(DeadDFAState)
+			tr.solStrictState = uint16(DeadDFAState)
+			tr.solIndentState = uint16(DeadDFAState)
+			tr.inLeadTrim = false
+			tr.inLineIndent = false
+			if tr.hasPendingTrim {
+				tr.clearPendingTrim()
+			}
+		}
+	}
+}
+
+func (p *Program) resolveRawSpan(sc *Scratch, trackKind TrackKind, mFrom, mTo int) (int, int) {
+	if trackKind != TrackDecoded {
+		return mFrom, mTo
+	}
+	return sc.NormRawRange(mFrom, mTo)
+}
+
+func (p *Program) fireTrieOutputs(
+	sc *Scratch,
+	tr *trackRuntime,
+	trackKind TrackKind,
+	raw, trackBuf []byte,
+	trie *pureTrieDFA,
+	state uint16,
+	startIdx, i int,
+	isExactSOI bool,
+) (jmpOp uint8, jmpTarget MachineID, hold bool) {
+	os := trie.outStart[state]
+	oe := trie.outEnd[state]
+	isFenced := (tr.ctx & CtxCodeFenceMask) != 0
+	for oi := os; oi < oe; oi++ {
+		ent := &trie.outFlat[oi]
+		if isExactSOI && ent.exactTrim {
+			w := ent.exactBit >> 6
+			bit := uint64(1) << (ent.exactBit & 63)
+			tr.pendingExactFlags[w] |= bit
+			if !isFenced {
+				tr.pendingExactUnf[w] |= bit
+			}
+			tr.hasPendingTrim = true
+			continue
+		}
+		if ent.hasFlag {
+			f := ent.flag
+			if int(f) < MaxFlags {
+				w := f >> 6
+				bit := uint64(1) << (f & 63)
+				tr.flags[w] |= bit
+				if !isFenced {
+					tr.unfFlags[w] |= bit
+				}
+				tr.dirtyFlagWords |= uint32(1) << w
+			}
+		}
+		if ent.fn != nil {
+			mFrom := startIdx
+			mTo := i + 1
+			if mFrom < 0 {
+				mFrom = i + 1 - int(ent.litLen)
+			}
+			rf, rt := p.resolveRawSpan(sc, trackKind, mFrom, mTo)
+			sc.actx = ActionCtx{
+				sc:        sc,
+				tr:        tr,
+				trackKind: trackKind,
+				raw:       raw,
+				trackBuf:  trackBuf,
+				curByte:   trackBuf[i],
+				mFrom:     mFrom,
+				mTo:       mTo,
+				rawFrom:   rf,
+				rawTo:     rt,
+			}
+			ent.fn(&sc.actx)
+			if sc.actx.jmpOp != jmpNone {
+				return sc.actx.jmpOp, sc.actx.jmpTarget, sc.actx.hold
+			}
+		}
+	}
+	return jmpNone, 0, false
+}
+
+func (p *Program) stepTrackTries(
+	sc *Scratch,
+	tr *trackRuntime,
+	trackKind TrackKind,
+	raw, trackBuf []byte,
+	cm *compiledMachine,
+	i int,
+	b byte,
+) (jmpOp uint8, jmpTarget MachineID, hold bool) {
+	if cm.rawSOITrie.enabled && tr.rawSOIState != uint16(DeadDFAState) {
+		v := cm.rawSOITrie.trans[(int(tr.rawSOIState)<<int(cm.rawSOITrie.alphaShift))|int(cm.rawSOITrie.alphaMap[b])]
+		tr.rawSOIState = uint16(v)
+		if (v & 0x80000000) != 0 {
+			if jOp, jTgt, h := p.fireTrieOutputs(sc, tr, trackKind, raw, trackBuf, &cm.rawSOITrie, tr.rawSOIState, 0, i, false); jOp != jmpNone {
+				return jOp, jTgt, h
+			}
+		}
+	}
+	if cm.trimSOITrie.enabled {
+		if tr.inLeadTrim {
+			if !trimWSLUT[b] {
+				tr.inLeadTrim = false
+				tr.trimStartIdx = i
+				if tr.trimSOIState != uint16(DeadDFAState) {
+					v := cm.trimSOITrie.trans[(int(tr.trimSOIState)<<int(cm.trimSOITrie.alphaShift))|int(cm.trimSOITrie.alphaMap[b])]
+					tr.trimSOIState = uint16(v)
+					if (v & 0x80000000) != 0 {
+						if jOp, jTgt, h := p.fireTrieOutputs(sc, tr, trackKind, raw, trackBuf, &cm.trimSOITrie, tr.trimSOIState, tr.trimStartIdx, i, true); jOp != jmpNone {
+							return jOp, jTgt, h
+						}
+					}
+				}
+			}
+		} else if tr.trimSOIState != uint16(DeadDFAState) {
+			v := cm.trimSOITrie.trans[(int(tr.trimSOIState)<<int(cm.trimSOITrie.alphaShift))|int(cm.trimSOITrie.alphaMap[b])]
+			tr.trimSOIState = uint16(v)
+			if (v & 0x80000000) != 0 {
+				if jOp, jTgt, h := p.fireTrieOutputs(sc, tr, trackKind, raw, trackBuf, &cm.trimSOITrie, tr.trimSOIState, tr.trimStartIdx, i, true); jOp != jmpNone {
+					return jOp, jTgt, h
+				}
+			}
+		}
+	}
+	if cm.solStrictTrie.enabled {
+		if tr.solStrictState != uint16(DeadDFAState) {
+			v := cm.solStrictTrie.trans[(int(tr.solStrictState)<<int(cm.solStrictTrie.alphaShift))|int(cm.solStrictTrie.alphaMap[b])]
+			tr.solStrictState = uint16(v)
+			if (v & 0x80000000) != 0 {
+				if jOp, jTgt, h := p.fireTrieOutputs(sc, tr, trackKind, raw, trackBuf, &cm.solStrictTrie, tr.solStrictState, tr.solStrictStart, i, false); jOp != jmpNone {
+					return jOp, jTgt, h
+				}
+			}
+		}
+		if b == '\n' || b == '\r' {
+			tr.solStrictState = 0
+			tr.solStrictStart = i + 1
+		}
+	}
+	if cm.solIndentTrie.enabled {
+		if b == '\n' || b == '\r' {
+			if tr.solIndentState != uint16(DeadDFAState) && !tr.inLineIndent {
+				v := cm.solIndentTrie.trans[(int(tr.solIndentState)<<int(cm.solIndentTrie.alphaShift))|int(cm.solIndentTrie.alphaMap[b])]
+				tr.solIndentState = uint16(v)
+				if (v & 0x80000000) != 0 {
+					if jOp, jTgt, h := p.fireTrieOutputs(sc, tr, trackKind, raw, trackBuf, &cm.solIndentTrie, tr.solIndentState, tr.solIndentStart, i, false); jOp != jmpNone {
+						return jOp, jTgt, h
+					}
+				}
+			}
+			tr.solIndentState = 0
+			tr.inLineIndent = true
+			tr.solIndentStart = i + 1
+		} else if tr.inLineIndent {
+			if b != ' ' && b != '\t' {
+				tr.inLineIndent = false
+				tr.solIndentStart = i
+				v := cm.solIndentTrie.trans[int(cm.solIndentTrie.alphaMap[b])]
+				tr.solIndentState = uint16(v)
+				if (v & 0x80000000) != 0 {
+					if jOp, jTgt, h := p.fireTrieOutputs(sc, tr, trackKind, raw, trackBuf, &cm.solIndentTrie, tr.solIndentState, tr.solIndentStart, i, false); jOp != jmpNone {
+						return jOp, jTgt, h
+					}
+				}
+			}
+		} else if tr.solIndentState != uint16(DeadDFAState) {
+			v := cm.solIndentTrie.trans[(int(tr.solIndentState)<<int(cm.solIndentTrie.alphaShift))|int(cm.solIndentTrie.alphaMap[b])]
+			tr.solIndentState = uint16(v)
+			if (v & 0x80000000) != 0 {
+				if jOp, jTgt, h := p.fireTrieOutputs(sc, tr, trackKind, raw, trackBuf, &cm.solIndentTrie, tr.solIndentState, tr.solIndentStart, i, false); jOp != jmpNone {
+					return jOp, jTgt, h
+				}
+			}
+		}
+	}
+	return jmpNone, 0, false
+}
+
+func (p *Program) applyDFAEffects(
+	sc *Scratch,
+	tr *trackRuntime,
+	trackKind TrackKind,
+	raw, trackBuf []byte,
+	i int,
+	selfID DFAID,
+	effects []compiledDFAEffect,
+) {
+	isFenced := (tr.ctx & CtxCodeFenceMask) != 0
+	for ei := 0; ei < len(effects); ei++ {
+		eff := effects[ei]
+		switch eff.op {
+		case dfaEffSetFlag:
+			if int(eff.id) < MaxFlags {
+				w := eff.id >> 6
+				bit := uint64(1) << (eff.id & 63)
+				tr.flags[w] |= bit
+				if !isFenced {
+					tr.unfFlags[w] |= bit
+				}
+				tr.dirtyFlagWords |= uint32(1) << w
+			}
+		case dfaEffClearFlag:
+			if int(eff.id) < MaxFlags {
+				w := eff.id >> 6
+				bit := uint64(1) << (eff.id & 63)
+				tr.flags[w] &^= bit
+				tr.unfFlags[w] &^= bit
+			}
+		case dfaEffAddSlot:
+			if int(eff.id) < MaxSlots {
+				tr.slots[eff.id] += eff.val
+				tr.dirtySlotMask[eff.id>>6] |= uint64(1) << (eff.id & 63)
+			}
+		case dfaEffSetSlotMax:
+			if int(eff.id) < MaxSlots && eff.val > tr.slots[eff.id] {
+				tr.slots[eff.id] = eff.val
+				tr.dirtySlotMask[eff.id>>6] |= uint64(1) << (eff.id & 63)
+			}
+		case dfaEffSetReg:
+			if int(eff.id) < MaxRegs {
+				tr.regs[eff.id] = eff.val
+				tr.dirtyRegMask[eff.id>>6] |= uint64(1) << (eff.id & 63)
+			}
+		case dfaEffAddReg:
+			if int(eff.id) < MaxRegs {
+				tr.regs[eff.id] += eff.val
+				tr.dirtyRegMask[eff.id>>6] |= uint64(1) << (eff.id & 63)
+			}
+		case dfaEffSetRegMax:
+			if int(eff.id) < MaxRegs && eff.val > tr.regs[eff.id] {
+				tr.regs[eff.id] = eff.val
+				tr.dirtyRegMask[eff.id>>6] |= uint64(1) << (eff.id & 63)
+			}
+		case dfaEffPark:
+			if int(selfID) < MaxParallelDFAs {
+				tr.activeDFAMask &^= uint64(1) << selfID
+			}
+		case dfaEffEnterDFA:
+			if int(eff.id) < MaxParallelDFAs {
+				bit := uint64(1) << eff.id
+				if (tr.activeDFAMask & bit) == 0 {
+					tr.activeDFAMask |= bit
+					tr.dfaEnteredMask |= bit
+					tr.dfaStates[eff.id] = DFAStart
+				}
+			}
+		case dfaEffRestartDFA:
+			if int(eff.id) < MaxParallelDFAs {
+				bit := uint64(1) << eff.id
+				tr.activeDFAMask |= bit
+				tr.dfaEnteredMask |= bit
+				tr.dfaStates[eff.id] = DFAStart
+			}
+		case dfaEffEnterSub:
+			if int(eff.id) < len(tr.subs) {
+				bit := uint64(1) << eff.id
+				if (tr.activeSubMask & bit) == 0 {
+					if tr.subs[eff.id] != nil {
+						tr.subs[eff.id].Reset()
+					}
+					tr.activeSubMask |= bit
+					tr.subEnteredMask |= bit
+				}
+			}
+		case dfaEffAction:
+			if eff.fn != nil {
+				var curB byte
+				mFrom, mTo := len(trackBuf), len(trackBuf)
+				rf, rt := len(raw), len(raw)
+				if i >= 0 && i < len(trackBuf) {
+					curB = trackBuf[i]
+					mFrom = i
+					mTo = i + 1
+					rf, rt = p.resolveRawSpan(sc, trackKind, mFrom, mTo)
+				}
+				sc.actx = ActionCtx{
+					sc:        sc,
+					tr:        tr,
+					trackKind: trackKind,
+					raw:       raw,
+					trackBuf:  trackBuf,
+					curByte:   curB,
+					mFrom:     mFrom,
+					mTo:       mTo,
+					rawFrom:   rf,
+					rawTo:     rt,
+				}
+				eff.fn(&sc.actx)
+			}
+		}
+	}
+}
+
+func (p *Program) stepTrackExtras(
+	sc *Scratch,
+	tr *trackRuntime,
+	trackKind TrackKind,
+	raw, trackBuf []byte,
+	i int,
+	b byte,
+	preDFAMask uint64,
+	preSubMask uint64,
+) {
+	if pm := tr.activeProdMask; pm != 0 {
+		for pm != 0 {
+			pi := bits.TrailingZeros64(pm)
+			pm &= pm - 1
+			prod := &p.prodDFAs[pi]
+			ps := tr.prodStates[pi]
+			v := prod.trans[(int(ps)<<int(prod.alphaShift))|int(prod.alphaMap[b])]
+			var nextState uint16
+			if (v & 0x80000000) == 0 {
+				nextState = uint16(v)
+			} else {
+				ed := prod.effTable[v&0x7fffffff]
+				nextState = ed.nextState
+				p.applyDFAEffects(sc, tr, trackKind, raw, trackBuf, i, 0, prod.effects[ed.effStart:ed.effEnd])
+			}
+			tr.prodStates[pi] = nextState
+			if nextState == prod.deadState {
+				tr.activeProdMask &^= uint64(1) << pi
+			}
+		}
+	}
+	if dm := preDFAMask; dm != 0 {
+		for dm != 0 {
+			id := bits.TrailingZeros64(dm)
+			dm &= dm - 1
+			sIdx := p.dfaToStandalone[id]
+			if sIdx < 0 {
+				continue
+			}
+			dfa := &p.standaloneDFAs[sIdx]
+			st := tr.dfaStates[id]
+			if st == DeadDFAState {
+				tr.activeDFAMask &^= uint64(1) << id
+				continue
+			}
+			v := dfa.trans[(int(st)<<int(dfa.alphaShift))|int(dfa.alphaMap[b])]
+			var nextState uint16
+			if (v & 0x80000000) == 0 {
+				nextState = uint16(v)
+				tr.dfaStates[id] = DFAState(nextState)
+			} else {
+				ed := dfa.effTable[v&0x7fffffff]
+				nextState = ed.nextState
+				tr.dfaStates[id] = DFAState(nextState)
+				p.applyDFAEffects(sc, tr, trackKind, raw, trackBuf, i, DFAID(id), dfa.effects[ed.effStart:ed.effEnd])
+			}
+			if nextState == uint16(DeadDFAState) {
+				tr.activeDFAMask &^= uint64(1) << id
+			}
+		}
+	}
+	if preSubMask != 0 {
+		rf, rt := i, i+1
+		if trackKind == TrackDecoded {
+			rf, rt = sc.NormRawRange(i, i+1)
+		}
+		if sc.actx.tr != tr || sc.actx.trackKind != trackKind || len(sc.actx.trackBuf) != len(trackBuf) {
+			sc.actx.sc = sc
+			sc.actx.tr = tr
+			sc.actx.trackKind = trackKind
+			sc.actx.raw = raw
+			sc.actx.trackBuf = trackBuf
+		}
+		sc.actx.curByte = b
+		sc.actx.mFrom = i
+		sc.actx.mTo = i + 1
+		sc.actx.rawFrom = rf
+		sc.actx.rawTo = rt
+		sc.actx.jmpOp = jmpNone
+		sc.actx.hold = false
+		sm := preSubMask
+		for sm != 0 {
+			id := bits.TrailingZeros64(sm)
+			sm &= sm - 1
+			sub := tr.subs[id]
+			if sub == nil || !sub.Step(&sc.actx, b) {
+				tr.activeSubMask &^= uint64(1) << id
+			}
+		}
+	}
+}
+
+func (p *Program) fireACOutputs(
+	sc *Scratch,
+	tr *trackRuntime,
+	trackKind TrackKind,
+	raw, trackBuf []byte,
+	cm *compiledMachine,
+	i int,
+	postZW *uint8,
+	hasPostZW *bool,
+) (retryHold bool) {
+	os := cm.ac.outStart[tr.acState]
+	oe := cm.ac.outEnd[tr.acState]
+	for oi := os; oi < oe; oi++ {
+		ent := &cm.ac.outFlat[oi]
+		mFrom := i + 1 - int(ent.litLen)
+		if mFrom < 0 {
+			continue
+		}
+		if ent.caseExact && !bytes.Equal(trackBuf[mFrom:i+1], ent.rawBytes) {
+			continue
+		}
+		if ent.isTrimSuffix {
+			w := ent.suffixBit >> 6
+			bit := uint64(1) << (ent.suffixBit & 63)
+			tr.pendingSuffixFlags[w] |= bit
+			if (tr.ctx & CtxCodeFenceMask) == 0 {
+				tr.pendingSuffixUnf[w] |= bit
+			}
+			tr.hasPendingTrim = true
+			continue
+		}
+		if !ent.isGlushkov {
+			rf, rt := p.resolveRawSpan(sc, trackKind, mFrom, i+1)
+			jmpOp, jmpTarget, hold := p.fireLocalPattern(sc, tr, trackKind, raw, trackBuf, cm, ent.targetIdx, mFrom, i+1, rf, rt)
+			if jmpOp != jmpNone {
+				applyMachineJump(tr, jmpOp, jmpTarget, len(p.machines))
+				if hold {
+					return true
+				}
+				return false
+			}
+		} else {
+			if ent.hasPreClass {
+				if mFrom <= 0 {
+					continue
+				}
+				preB := trackBuf[mFrom-1]
+				if (ent.preClass[preB>>6] & (uint64(1) << (preB & 63))) == 0 {
+					continue
+				}
+				mFrom--
+			}
+			if ent.leadZW != 0 {
+				mFromZW := computeZWFlags(trackBuf, mFrom)
+				if (mFromZW & ent.leadZW) != ent.leadZW {
+					continue
+				}
+			}
+			gp := &cm.glushkovs[ent.targetIdx]
+			acc := ent.instantAccept
+			if !acc && ent.hasCondAccept {
+				if !*hasPostZW {
+					*postZW = computeZWFlags(trackBuf, i+1)
+					*hasPostZW = true
+				}
+				for _, ca := range gp.condAccept {
+					if (*postZW & ca.reqMask) == ca.reqMask {
+						for w := 0; w < int(ent.nword); w++ {
+							if (ent.initWords[w] & ca.bits[w]) != 0 {
+								acc = true
+								break
+							}
+						}
+						if acc {
+							break
+						}
+					}
+				}
+			}
+			if acc {
+				rf, rt := p.resolveRawSpan(sc, trackKind, mFrom, i+1)
+				jmpOp, jmpTarget, hold := p.fireLocalPattern(sc, tr, trackKind, raw, trackBuf, cm, gp.localPat, mFrom, i+1, rf, rt)
+				if jmpOp != jmpNone {
+					applyMachineJump(tr, jmpOp, jmpTarget, len(p.machines))
+					if hold {
+						return true
+					}
+					return false
+				}
+			} else if ent.canContinue {
+				spawnGlushkovRunner(tr, ent.targetIdx, ent.nword, int32(mFrom), ent.initWords)
+			}
+		}
+	}
+	return false
+}
+
+func (p *Program) stepTrackByte(
+	sc *Scratch,
+	tr *trackRuntime,
+	trackKind TrackKind,
+	raw []byte,
+	trackBuf []byte,
+	i int,
+) {
+	b := trackBuf[i]
+	preDFAMask := tr.activeDFAMask
+	preSubMask := tr.activeSubMask
+	if !trimWSLUT[b] && tr.hasPendingTrim {
+		tr.clearPendingTrim()
+	}
+
+	cm := &p.machines[tr.curMachine]
+	if (cm.rawSOITrie.enabled || cm.trimSOITrie.enabled || cm.solStrictTrie.enabled || cm.solIndentTrie.enabled) &&
+		(tr.inLeadTrim || tr.inLineIndent || ((b == '\n' || b == '\r') && (cm.solStrictTrie.enabled || cm.solIndentTrie.enabled)) || (tr.rawSOIState&tr.trimSOIState&tr.solStrictState&tr.solIndentState) != uint16(DeadDFAState)) {
+		if jOp, jTgt, hold := p.stepTrackTries(sc, tr, trackKind, raw, trackBuf, cm, i, b); jOp != jmpNone {
+			applyMachineJump(tr, jOp, jTgt, len(p.machines))
+			if hold {
+				p.stepTrackByteSlow(sc, tr, trackKind, raw, trackBuf, i, 1)
+			}
+			if tr.activeProdMask != 0 || preDFAMask != 0 || preSubMask != 0 {
+				p.stepTrackExtras(sc, tr, trackKind, raw, trackBuf, i, b, preDFAMask, preSubMask)
+			}
+			return
+		}
+	}
+
+	if cm.onAnyByte == nil && len(tr.runners) == 0 {
+		starterHit := (cm.starterMask[b>>6] & (uint64(1) << (b & 63))) != 0
+		if starterHit && (cm.starterAccept1Mask[b>>6]&(uint64(1)<<(b&63))) == 0 {
+			if i+1 >= len(trackBuf) {
+				starterHit = false
+			} else {
+				bn := trackBuf[i+1]
+				starterHit = (cm.starterUnionNext[b][bn>>6] & (uint64(1) << (bn & 63))) != 0
+			}
+		}
+		if !starterHit {
+			var hasOut bool
+			if !cm.ac.use32 {
+				nxt := cm.ac.trans16[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+				tr.acState = int(nxt & 0x7fff)
+				hasOut = nxt >= 0x8000
+			} else {
+				nxt := cm.ac.trans32[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+				tr.acState = int(nxt & 0x7fffffff)
+				hasOut = nxt >= 0x80000000
+			}
+			if hasOut {
+				var postZW uint8
+				var hasPostZW bool
+				if p.fireACOutputs(sc, tr, trackKind, raw, trackBuf, cm, i, &postZW, &hasPostZW) {
+					p.stepTrackByteSlow(sc, tr, trackKind, raw, trackBuf, i, 1)
+				}
+			}
+			if tr.activeProdMask != 0 || preDFAMask != 0 || preSubMask != 0 {
+				p.stepTrackExtras(sc, tr, trackKind, raw, trackBuf, i, b, preDFAMask, preSubMask)
+			}
+			return
+		}
+	}
+	p.stepTrackByteSlow(sc, tr, trackKind, raw, trackBuf, i, 0)
+	if tr.activeProdMask != 0 || preDFAMask != 0 || preSubMask != 0 {
+		p.stepTrackExtras(sc, tr, trackKind, raw, trackBuf, i, b, preDFAMask, preSubMask)
+	}
+}
+
+func (p *Program) stepTrackByteSlow(
+	sc *Scratch,
+	tr *trackRuntime,
+	trackKind TrackKind,
+	raw []byte,
+	trackBuf []byte,
+	i int,
+	startIter int,
+) {
+	b := trackBuf[i]
+	for iter := startIter; iter < 5; iter++ {
+		cm := &p.machines[tr.curMachine]
+		var hasOut bool
+
+		if iter > startIter && (cm.rawSOITrie.enabled || cm.trimSOITrie.enabled || cm.solStrictTrie.enabled || cm.solIndentTrie.enabled) {
+			if jOp, jTgt, hold := p.stepTrackTries(sc, tr, trackKind, raw, trackBuf, cm, i, b); jOp != jmpNone {
+				applyMachineJump(tr, jOp, jTgt, len(p.machines))
+				if hold {
+					continue
+				}
+				return
+			}
+		}
+
+		// 1. Per-byte machine hook (e.g. lexer / nested machine delimiters)
+		if cm.onAnyByte != nil {
+			sc.actx = ActionCtx{
+				sc:        sc,
+				tr:        tr,
+				trackKind: trackKind,
+				raw:       raw,
+				trackBuf:  trackBuf,
+				curByte:   b,
+				mFrom:     i,
+				mTo:       i + 1,
+				rawFrom:   i,
+				rawTo:     i + 1,
+			}
+			if trackKind == TrackDecoded {
+				sc.actx.rawFrom, sc.actx.rawTo = sc.NormRawRange(i, i+1)
+			}
+			cm.onAnyByte(&sc.actx)
+			if sc.actx.jmpOp != jmpNone {
+				applyMachineJump(tr, sc.actx.jmpOp, sc.actx.jmpTarget, len(p.machines))
+				if sc.actx.hold {
+					continue
+				}
+				return
+			}
+			if sc.actx.hold {
+				continue
+			}
+		}
+
+		// Lazy boundary zero-width flags cache (computed at most once per byte if needed)
+		var preZW, postZW uint8
+		hasPreZW, hasPostZW := false, false
+
+		// 2. Advance active Glushkov runners on byte b
+		if len(tr.runners) > 0 {
+			writeIdx := 0
+			nRun := len(tr.runners)
+			for ri := 0; ri < nRun; ri++ {
+				r := tr.runners[ri]
+				gp := &cm.glushkovs[r.gIdx]
+				accepted := false
+				alive := false
+
+				if gp.single && !gp.hasZW {
+					prev := r.state[0]
+					next := (prev << 1) & gp.chainTarget1
+					exc := prev & gp.excMask1
+					for exc != 0 {
+						bit := bits.TrailingZeros64(exc)
+						exc &= exc - 1
+						next |= gp.excFollow1[bit]
+					}
+					next &= gp.reach1[b]
+					if next != 0 {
+						alive = true
+						r.state[0] = next
+						accepted = (next & gp.lastAny1) != 0
+					}
+				} else if !gp.hasZW {
+					nw := gp.nword
+					var next [8]uint64
+					var carry uint64
+					for w := 0; w < nw; w++ {
+						next[w] = ((r.state[w] << 1) | carry) & gp.chainTgt[w]
+						carry = r.state[w] >> 63
+					}
+					for w := 0; w < nw; w++ {
+						exc := r.state[w] & gp.excMask[w]
+						for exc != 0 {
+							bit := bits.TrailingZeros64(exc)
+							exc &= exc - 1
+							p := w*64 + bit
+							for ww := 0; ww < nw; ww++ {
+								next[ww] |= gp.excFlw[p][ww]
+							}
+						}
+					}
+					base := int(b) * nw
+					var anyNonZero uint64
+					for w := 0; w < nw; w++ {
+						next[w] &= gp.reachFlat[base+w]
+						anyNonZero |= next[w]
+					}
+					if anyNonZero != 0 {
+						alive = true
+						r.state = next
+						for w := 0; w < nw; w++ {
+							if (next[w] & gp.lastAny[w]) != 0 {
+								accepted = true
+								break
+							}
+						}
+					}
+				} else {
+					// Zero-width guarded multi-position / single-position Glushkov step
+					if !hasPreZW {
+						preZW = computeZWFlags(trackBuf, i)
+						hasPreZW = true
+					}
+					nw := gp.nword
+					var next [8]uint64
+					var carry uint64
+					for w := 0; w < nw; w++ {
+						next[w] = ((r.state[w] << 1) | carry) & gp.chainTgt[w]
+						carry = r.state[w] >> 63
+					}
+					for w := 0; w < nw; w++ {
+						exc := r.state[w] & gp.excMask[w]
+						for exc != 0 {
+							bit := bits.TrailingZeros64(exc)
+							exc &= exc - 1
+							pos := w*64 + bit
+							for ww := 0; ww < nw; ww++ {
+								next[ww] |= gp.excFlw[pos][ww]
+							}
+						}
+						// Apply conditional follow edges matching boundary i (preZW)
+						mAll := r.state[w]
+						for mAll != 0 {
+							bit := bits.TrailingZeros64(mAll)
+							mAll &= mAll - 1
+							pos := w*64 + bit
+							if pos < len(gp.condFollow) {
+								for _, cf := range gp.condFollow[pos] {
+									if (preZW & cf.reqMask) == cf.reqMask {
+										for ww := 0; ww < nw; ww++ {
+											next[ww] |= cf.bits[ww]
+										}
+									}
+								}
+							}
+						}
+					}
+					var anyNonZero uint64
+					if gp.single {
+						next[0] &= gp.reach1[b]
+						anyNonZero = next[0]
+					} else {
+						base := int(b) * nw
+						for w := 0; w < nw; w++ {
+							next[w] &= gp.reachFlat[base+w]
+							anyNonZero |= next[w]
+						}
+					}
+					if anyNonZero != 0 {
+						alive = true
+						r.state = next
+						for w := 0; w < nw; w++ {
+							if (next[w] & gp.lastAny[w]) != 0 {
+								accepted = true
+								break
+							}
+						}
+						if !accepted && len(gp.condAccept) > 0 {
+							if !hasPostZW {
+								postZW = computeZWFlags(trackBuf, i+1)
+								hasPostZW = true
+							}
+							for _, ca := range gp.condAccept {
+								if (postZW & ca.reqMask) == ca.reqMask {
+									for w := 0; w < nw; w++ {
+										if (next[w] & ca.bits[w]) != 0 {
+											accepted = true
+											break
+										}
+									}
+									if accepted {
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+
+				if alive && !accepted {
+					tr.runners[writeIdx] = r
+					writeIdx++
+				}
+				if accepted {
+					mFrom := int(r.start)
+					mTo := i + 1
+					rf, rt := p.resolveRawSpan(sc, trackKind, mFrom, mTo)
+					jmpOp, jmpTarget, hold := p.fireLocalPattern(sc, tr, trackKind, raw, trackBuf, cm, gp.localPat, mFrom, mTo, rf, rt)
+					if jmpOp != jmpNone {
+						applyMachineJump(tr, jmpOp, jmpTarget, len(p.machines))
+						if hold {
+							goto retryHold
+						}
+						return
+					}
+				}
+			}
+			tr.runners = tr.runners[:writeIdx]
+		}
+
+		// 3. Check dormant non-AC starter triggers for byte b
+		if (cm.starterMask[b>>6] & (uint64(1) << (b & 63))) != 0 {
+			stList := cm.starters[b]
+			for si := 0; si < len(stList); si++ {
+				st := &stList[si]
+				if !st.canAccept1 {
+					if i+1 >= len(trackBuf) {
+						continue
+					}
+					bn := trackBuf[i+1]
+					if (st.nextValid[bn>>6] & (uint64(1) << (bn & 63))) == 0 {
+						continue
+					}
+				}
+				gp := &cm.glushkovs[st.gIdx]
+				var init [8]uint64
+				nw := gp.nword
+				if !st.hasZW {
+					if gp.single {
+						init[0] = st.initBits[0] & gp.reach1[b]
+					} else {
+						base := int(b) * nw
+						for w := 0; w < nw; w++ {
+							init[w] = gp.first[w] & gp.reachFlat[base+w]
+						}
+					}
+				} else {
+					if !hasPreZW {
+						preZW = computeZWFlags(trackBuf, i)
+						hasPreZW = true
+					}
+					for w := 0; w < nw; w++ {
+						init[w] = gp.first[w]
+					}
+					for _, cf := range gp.condFirst {
+						if (preZW & cf.reqMask) == cf.reqMask {
+							for w := 0; w < nw; w++ {
+								init[w] |= cf.bits[w]
+							}
+						}
+					}
+					if gp.single {
+						init[0] &= gp.reach1[b]
+					} else {
+						base := int(b) * nw
+						for w := 0; w < nw; w++ {
+							init[w] &= gp.reachFlat[base+w]
+						}
+					}
+				}
+
+				var anyNZ uint64
+				var accepted bool
+				for w := 0; w < nw; w++ {
+					anyNZ |= init[w]
+					if (init[w] & gp.lastAny[w]) != 0 {
+						accepted = true
+					}
+				}
+				if anyNZ == 0 {
+					continue
+				}
+				if !accepted && gp.hasZW && len(gp.condAccept) > 0 {
+					if !hasPostZW {
+						postZW = computeZWFlags(trackBuf, i+1)
+						hasPostZW = true
+					}
+					for _, ca := range gp.condAccept {
+						if (postZW & ca.reqMask) == ca.reqMask {
+							for w := 0; w < nw; w++ {
+								if (init[w] & ca.bits[w]) != 0 {
+									accepted = true
+									break
+								}
+							}
+							if accepted {
+								break
+							}
+						}
+					}
+				}
+				if !accepted {
+					spawnGlushkovRunner(tr, st.gIdx, uint8(nw), int32(i), init)
+				} else {
+					rf, rt := p.resolveRawSpan(sc, trackKind, i, i+1)
+					jmpOp, jmpTarget, hold := p.fireLocalPattern(sc, tr, trackKind, raw, trackBuf, cm, gp.localPat, i, i+1, rf, rt)
+					if jmpOp != jmpNone {
+						applyMachineJump(tr, jmpOp, jmpTarget, len(p.machines))
+						if hold {
+							goto retryHold
+						}
+						return
+					}
+				}
+			}
+		}
+
+		// 4. Advance case-folded alphabet-compressed AC DFA on byte b
+		if !cm.ac.use32 {
+			nxt := cm.ac.trans16[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+			tr.acState = int(nxt & 0x7fff)
+			hasOut = nxt >= 0x8000
+		} else {
+			nxt := cm.ac.trans32[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+			tr.acState = int(nxt & 0x7fffffff)
+			hasOut = nxt >= 0x80000000
+		}
+
+		if hasOut {
+			if p.fireACOutputs(sc, tr, trackKind, raw, trackBuf, cm, i, &postZW, &hasPostZW) {
+				goto retryHold
+			}
+		}
+		return
+
+	retryHold:
+	}
+}
+
+func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte) {
+	cm := &p.machines[tr.curMachine]
+
+	// 1. Commit pending ExactTrimFlag and TrimSuffixFlag bits (only whitespace followed until EOF).
+	if tr.hasPendingTrim {
+		for w := 0; w < PendingFlagWords; w++ {
+			if pm := tr.pendingExactFlags[w]; pm != 0 && len(cm.exactFlagMap) > 0 {
+				for pm != 0 {
+					bit := bits.TrailingZeros64(pm)
+					pm &= pm - 1
+					idx := w*64 + bit
+					if idx < len(cm.exactFlagMap) {
+						f := cm.exactFlagMap[idx]
+						if int(f) < MaxFlags {
+							fw := f >> 6
+							tr.flags[fw] |= uint64(1) << (f & 63)
+							tr.dirtyFlagWords |= uint32(1) << fw
+						}
+					}
+				}
+			}
+			if pum := tr.pendingExactUnf[w]; pum != 0 && len(cm.exactFlagMap) > 0 {
+				for pum != 0 {
+					bit := bits.TrailingZeros64(pum)
+					pum &= pum - 1
+					idx := w*64 + bit
+					if idx < len(cm.exactFlagMap) {
+						f := cm.exactFlagMap[idx]
+						if int(f) < MaxFlags {
+							fw := f >> 6
+							tr.unfFlags[fw] |= uint64(1) << (f & 63)
+							tr.dirtyFlagWords |= uint32(1) << fw
+						}
+					}
+				}
+			}
+			if sm := tr.pendingSuffixFlags[w]; sm != 0 && len(cm.suffixFlagMap) > 0 {
+				for sm != 0 {
+					bit := bits.TrailingZeros64(sm)
+					sm &= sm - 1
+					idx := w*64 + bit
+					if idx < len(cm.suffixFlagMap) {
+						f := cm.suffixFlagMap[idx]
+						if int(f) < MaxFlags {
+							fw := f >> 6
+							tr.flags[fw] |= uint64(1) << (f & 63)
+							tr.dirtyFlagWords |= uint32(1) << fw
+						}
+					}
+				}
+			}
+			if sum := tr.pendingSuffixUnf[w]; sum != 0 && len(cm.suffixFlagMap) > 0 {
+				for sum != 0 {
+					bit := bits.TrailingZeros64(sum)
+					sum &= sum - 1
+					idx := w*64 + bit
+					if idx < len(cm.suffixFlagMap) {
+						f := cm.suffixFlagMap[idx]
+						if int(f) < MaxFlags {
+							fw := f >> 6
+							tr.unfFlags[fw] |= uint64(1) << (f & 63)
+							tr.dirtyFlagWords |= uint32(1) << fw
+						}
+					}
+				}
+			}
+		}
+	}
+
+	n := len(trackBuf)
+	// 2. Unpack product DFAs final states into tr.dfaStates & apply product EOF effects.
+	for pi := range p.prodDFAs {
+		prod := &p.prodDFAs[pi]
+		ps := tr.prodStates[pi]
+		k := len(prod.compIDs)
+		base := int(ps) * k
+		for slot, compID := range prod.compIDs {
+			tr.dfaStates[compID] = prod.stateTuple[base+slot]
+		}
+		if prod.hasEOF && int(ps) < len(prod.eofStart) {
+			es := prod.eofStart[ps]
+			ee := prod.eofEnd[ps]
+			if es < ee {
+				p.applyDFAEffects(sc, tr, trackKind, raw, trackBuf, n, 0, prod.effects[es:ee])
+			}
+		}
+	}
+
+	// 3. Apply standalone ParallelDFA EOF effects for all DFAs entered during this track.
+	if len(p.standaloneDFAs) > 0 {
+		for sIdx := range p.standaloneDFAs {
+			dfa := &p.standaloneDFAs[sIdx]
+			id := dfa.id
+			if (tr.dfaEnteredMask & (uint64(1) << id)) == 0 {
+				continue
+			}
+			st := tr.dfaStates[id]
+			if st == DeadDFAState || int(st) >= len(dfa.eofStart) {
+				continue
+			}
+			es := dfa.eofStart[st]
+			ee := dfa.eofEnd[st]
+			if es < ee {
+				p.applyDFAEffects(sc, tr, trackKind, raw, trackBuf, n, id, dfa.effects[es:ee])
+			}
+		}
+	}
+
+	// 4. Invoke OnEOF on all TrackState sub-machines entered during this track.
+	if tr.subEnteredMask != 0 {
+		sc.actx = ActionCtx{
+			sc:        sc,
+			tr:        tr,
+			trackKind: trackKind,
+			raw:       raw,
+			trackBuf:  trackBuf,
+			curByte:   0,
+			mFrom:     n,
+			mTo:       n,
+			rawFrom:   len(raw),
+			rawTo:     len(raw),
+		}
+		sm := tr.subEnteredMask
+		for sm != 0 {
+			id := bits.TrailingZeros64(sm)
+			sm &= sm - 1
+			if id < len(tr.subs) && tr.subs[id] != nil {
+				tr.subs[id].OnEOF(&sc.actx)
+			}
+		}
+	}
+
+	// 5. Materialize chain depth fractions & machine onEOF.
+	if p.numChains <= 64 {
+		cmask := tr.dirtyChainMask
+		for cmask != 0 {
+			cid := bits.TrailingZeros64(cmask)
+			cmask &= cmask - 1
+			inv := p.invTotalSteps[cid]
+			if ms := tr.maxStepReached[cid]; ms > 0 {
+				tr.chainDepth[cid] = float32(ms) * inv
+			}
+			if mu := tr.maxUnfencedStep[cid]; mu > 0 {
+				tr.unfencedDepth[cid] = float32(mu) * inv
+			}
+		}
+	} else {
+		for cid := 0; cid < p.numChains; cid++ {
+			inv := p.invTotalSteps[cid]
+			if ms := tr.maxStepReached[cid]; ms > 0 {
+				tr.chainDepth[cid] = float32(ms) * inv
+			}
+			if mu := tr.maxUnfencedStep[cid]; mu > 0 {
+				tr.unfencedDepth[cid] = float32(mu) * inv
+			}
+		}
+	}
+	if cm.onEOF != nil {
+		sc.actx = ActionCtx{
+			sc:        sc,
+			tr:        tr,
+			trackKind: trackKind,
+			raw:       raw,
+			trackBuf:  trackBuf,
+			curByte:   0,
+			mFrom:     n,
+			mTo:       n,
+			rawFrom:   len(raw),
+			rawTo:     len(raw),
+		}
+		cm.onEOF(&sc.actx)
+	}
+}
+
+// collectAllMatchesStream collects sorted minirehs.Match hits across data into sc.hitBuf
+// using MachineMain when p.db == nil (for ScanAllMatches parity).
+func (p *Program) collectAllMatchesStream(data []byte, sc *Scratch) {
+	if len(p.machines) == 0 || len(data) == 0 {
+		return
+	}
+	cm := &p.machines[MachineMain]
+	tr := &sc.rawTrack
+	tr.acState = 0
+	tr.runners = tr.runners[:0]
+
+	n := len(data)
+	for i := 0; i < n; i++ {
+		b := data[i]
+		var preZW, postZW uint8
+		hasPreZW, hasPostZW := false, false
+
+		if len(tr.runners) > 0 {
+			writeIdx := 0
+			for ri := 0; ri < len(tr.runners); ri++ {
+				r := tr.runners[ri]
+				gp := &cm.glushkovs[r.gIdx]
+				accepted, alive := false, false
+				nw := gp.nword
+				if gp.single && !gp.hasZW {
+					prev := r.state[0]
+					next := (prev << 1) & gp.chainTarget1
+					exc := prev & gp.excMask1
+					for exc != 0 {
+						bit := bits.TrailingZeros64(exc)
+						exc &= exc - 1
+						next |= gp.excFollow1[bit]
+					}
+					next &= gp.reach1[b]
+					if next != 0 {
+						alive = true
+						r.state[0] = next
+						accepted = (next & gp.lastAny1) != 0
+					}
+				} else {
+					if gp.hasZW && !hasPreZW {
+						preZW = computeZWFlags(data, i)
+						hasPreZW = true
+					}
+					var next [8]uint64
+					var carry uint64
+					for w := 0; w < nw; w++ {
+						next[w] = ((r.state[w] << 1) | carry) & gp.chainTgt[w]
+						carry = r.state[w] >> 63
+					}
+					for w := 0; w < nw; w++ {
+						exc := r.state[w] & gp.excMask[w]
+						for exc != 0 {
+							bit := bits.TrailingZeros64(exc)
+							exc &= exc - 1
+							pos := w*64 + bit
+							for ww := 0; ww < nw; ww++ {
+								next[ww] |= gp.excFlw[pos][ww]
+							}
+						}
+						if gp.hasZW {
+							mAll := r.state[w]
+							for mAll != 0 {
+								bit := bits.TrailingZeros64(mAll)
+								mAll &= mAll - 1
+								pos := w*64 + bit
+								if pos < len(gp.condFollow) {
+									for _, cf := range gp.condFollow[pos] {
+										if (preZW & cf.reqMask) == cf.reqMask {
+											for ww := 0; ww < nw; ww++ {
+												next[ww] |= cf.bits[ww]
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					var anyNZ uint64
+					if gp.single {
+						next[0] &= gp.reach1[b]
+						anyNZ = next[0]
+					} else {
+						base := int(b) * nw
+						for w := 0; w < nw; w++ {
+							next[w] &= gp.reachFlat[base+w]
+							anyNZ |= next[w]
+						}
+					}
+					if anyNZ != 0 {
+						alive = true
+						r.state = next
+						for w := 0; w < nw; w++ {
+							if (next[w] & gp.lastAny[w]) != 0 {
+								accepted = true
+								break
+							}
+						}
+						if !accepted && gp.hasZW && len(gp.condAccept) > 0 {
+							if !hasPostZW {
+								postZW = computeZWFlags(data, i+1)
+								hasPostZW = true
+							}
+							for _, ca := range gp.condAccept {
+								if (postZW & ca.reqMask) == ca.reqMask {
+									for w := 0; w < nw; w++ {
+										if (next[w] & ca.bits[w]) != 0 {
+											accepted = true
+											break
+										}
+									}
+									if accepted {
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+				if alive && !accepted {
+					tr.runners[writeIdx] = r
+					writeIdx++
+				}
+				if accepted {
+					pid := cm.localPatGlobal[gp.localPat]
+					sc.hitBuf = append(sc.hitBuf, minirehs.Match{ID: pid, From: int(r.start), To: i + 1})
+				}
+			}
+			tr.runners = tr.runners[:writeIdx]
+		}
+
+		if (cm.starterMask[b>>6] & (uint64(1) << (b & 63))) != 0 {
+			for si := 0; si < len(cm.starters[b]); si++ {
+				st := &cm.starters[b][si]
+				if !st.canAccept1 {
+					if i+1 >= n {
+						continue
+					}
+					bn := data[i+1]
+					if (st.nextValid[bn>>6] & (uint64(1) << (bn & 63))) == 0 {
+						continue
+					}
+				}
+				gp := &cm.glushkovs[st.gIdx]
+				nw := gp.nword
+				var init [8]uint64
+				if !st.hasZW {
+					if gp.single {
+						init[0] = st.initBits[0] & gp.reach1[b]
+					} else {
+						base := int(b) * nw
+						for w := 0; w < nw; w++ {
+							init[w] = gp.first[w] & gp.reachFlat[base+w]
+						}
+					}
+				} else {
+					if !hasPreZW {
+						preZW = computeZWFlags(data, i)
+						hasPreZW = true
+					}
+					for w := 0; w < nw; w++ {
+						init[w] = gp.first[w]
+					}
+					for _, cf := range gp.condFirst {
+						if (preZW & cf.reqMask) == cf.reqMask {
+							for w := 0; w < nw; w++ {
+								init[w] |= cf.bits[w]
+							}
+						}
+					}
+					if gp.single {
+						init[0] &= gp.reach1[b]
+					} else {
+						base := int(b) * nw
+						for w := 0; w < nw; w++ {
+							init[w] &= gp.reachFlat[base+w]
+						}
+					}
+				}
+				var anyNZ uint64
+				var accepted bool
+				for w := 0; w < nw; w++ {
+					anyNZ |= init[w]
+					if (init[w] & gp.lastAny[w]) != 0 {
+						accepted = true
+					}
+				}
+				if anyNZ == 0 {
+					continue
+				}
+				if !accepted && gp.hasZW && len(gp.condAccept) > 0 {
+					if !hasPostZW {
+						postZW = computeZWFlags(data, i+1)
+						hasPostZW = true
+					}
+					for _, ca := range gp.condAccept {
+						if (postZW & ca.reqMask) == ca.reqMask {
+							for w := 0; w < nw; w++ {
+								if (init[w] & ca.bits[w]) != 0 {
+									accepted = true
+									break
+								}
+							}
+							if accepted {
+								break
+							}
+						}
+					}
+				}
+				if !accepted {
+					spawnGlushkovRunner(tr, st.gIdx, uint8(nw), int32(i), init)
+				} else {
+					pid := cm.localPatGlobal[gp.localPat]
+					sc.hitBuf = append(sc.hitBuf, minirehs.Match{ID: pid, From: i, To: i + 1})
+				}
+			}
+		}
+
+		var hasOut bool
+		if !cm.ac.use32 {
+			nxt := cm.ac.trans16[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+			tr.acState = int(nxt & 0x7fff)
+			hasOut = nxt >= 0x8000
+		} else {
+			nxt := cm.ac.trans32[(tr.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+			tr.acState = int(nxt & 0x7fffffff)
+			hasOut = nxt >= 0x80000000
+		}
+		if hasOut {
+			os := cm.ac.outStart[tr.acState]
+			oe := cm.ac.outEnd[tr.acState]
+			for oi := os; oi < oe; oi++ {
+				ent := &cm.ac.outFlat[oi]
+				mFrom := i + 1 - int(ent.litLen)
+				if mFrom < 0 {
+					continue
+				}
+				if ent.caseExact && !bytes.Equal(data[mFrom:i+1], ent.rawBytes) {
+					continue
+				}
+				if ent.isTrimSuffix {
+					continue
+				}
+				if !ent.isGlushkov {
+					pid := cm.localPatGlobal[ent.targetIdx]
+					sc.hitBuf = append(sc.hitBuf, minirehs.Match{ID: pid, From: mFrom, To: i + 1})
+				} else {
+					if ent.hasPreClass {
+						if mFrom <= 0 {
+							continue
+						}
+						preB := data[mFrom-1]
+						if (ent.preClass[preB>>6] & (uint64(1) << (preB & 63))) == 0 {
+							continue
+						}
+						mFrom--
+					}
+					if ent.leadZW != 0 {
+						mFromZW := computeZWFlags(data, mFrom)
+						if (mFromZW & ent.leadZW) != ent.leadZW {
+							continue
+						}
+					}
+					gp := &cm.glushkovs[ent.targetIdx]
+					acc := ent.instantAccept
+					if !acc && ent.hasCondAccept {
+						if !hasPostZW {
+							postZW = computeZWFlags(data, i+1)
+							hasPostZW = true
+						}
+						for _, ca := range gp.condAccept {
+							if (postZW & ca.reqMask) == ca.reqMask {
+								for w := 0; w < int(ent.nword); w++ {
+									if (ent.initWords[w] & ca.bits[w]) != 0 {
+										acc = true
+										break
+									}
+								}
+								if acc {
+									break
+								}
+							}
+						}
+					}
+					if acc {
+						pid := cm.localPatGlobal[gp.localPat]
+						sc.hitBuf = append(sc.hitBuf, minirehs.Match{ID: pid, From: mFrom, To: i + 1})
+					} else if ent.canContinue {
+						spawnGlushkovRunner(tr, ent.targetIdx, ent.nword, int32(mFrom), ent.initWords)
+					}
+				}
+			}
+		}
+	}
+}
+
+// ==================== Program.ScanStream Single-Pass Engine ====================
+
+func ensureStreamDecodeBufs(sc *Scratch, decCap int) {
+	if cap(sc.normBuf) < decCap {
+		sc.normBuf = make([]byte, decCap)
+		sc.normRawFrom = make([]int32, decCap)
+		sc.normRawTo = make([]int32, decCap)
+	} else if len(sc.normBuf) < decCap {
+		sc.normBuf = sc.normBuf[:decCap]
+		sc.normRawFrom = sc.normRawFrom[:decCap]
+		sc.normRawTo = sc.normRawTo[:decCap]
+	}
+}
+
+var (
+	c99MinBytes  = 24
+	c99MinChunk  = 24
+	c99SkipBytes = 8
+)
+
+// ScanStream executes the complete Ragel-style single-pass engine over data:
+//   - Optional online byte morphology, UTF-8 validity, sliding window entropy, and 12-d N-gram sketches
+//   - Causal TrackRaw pattern/chain/flag/slot/callback/sub-machine state transitions
+//   - Optional lazy multi-layer inline decoding into TrackDecoded (with 384B lookahead lag)
+//   - Optional Base64/JWT extraction & EOF TrackBase64 execution
+//
+// Zero heap allocations when Scratch is reused and MaxDecodeBytes <= DefaultMaxDecodeBytes.
+func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOptions, sc *Scratch) (ContextFlag, error) {
+	if p == nil || len(p.machines) == 0 {
+		// Fallback gracefully if Program fell back to p.db
+		if p != nil && p.db != nil {
+			sc.Stats = StreamStats{BytesTotal: len(data), ValidUTF8: true}
+			return p.ScanWithContext(data, initCtx, sc)
+		}
+		return initCtx, nil
+	}
+
+	sc.resetStats(len(data), opts)
+	sc.curQuoteByte = 0
+	sc.curBracketDepth = 0
+
+	nc := p.numChains
+	ns := p.totalStepSlots
+	sc.rawTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+
+	n := len(data)
+	decCap := opts.MaxDecodeBytes
+	if decCap <= 0 {
+		decCap = DefaultMaxDecodeBytes
+	}
+	decLimit := n
+	if decLimit > decCap {
+		decLimit = decCap
+	}
+
+	if opts.EnableInlineDecode {
+		ensureStreamDecodeBufs(sc, decCap)
+		sc.sd.reset(decLimit)
+	}
+	if opts.EnableBase64Peek {
+		sc.b64State.reset()
+	}
+	if opts.EnableSketch12 {
+		sc.rawSketch.reset()
+		sc.statsDirtySketch = true
+	}
+
+	if n == 0 {
+		p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
+		if !opts.SkipLegacyMaterialize {
+			p.materializeLegacyOutputs(sc)
+		}
+		return sc.rawTrack.ctx, nil
+	}
+
+	// Single forward loop variables
+	half := n / 2
+	prevRole := -1
+	var prevCase uint8
+	roundDepth, sqDepth, curlyDepth, bracketImb, rawMaxNest := 0, 0, 0, 0, 0
+	repeatAdj, periodicAdj, tokenSwitches, caseFlips, alphaAdj := 0, 0, 0, 0, 0
+	var utf8State uint8
+	freq := &sc.rawFreq
+	collectMorph := opts.CollectMorphology
+	roleLUT := opts.RoleLUT
+	if collectMorph {
+		sc.statsDirtyMorph = true
+		if roleLUT != nil {
+			sc.statsDirtyRoles = true
+		}
+	}
+
+	var rawTrimAcc trimAccum
+	rawTrimAcc.reset()
+
+	winStep := 12
+	if n > 512 {
+		winStep = n / 32
+	}
+	nextWinEnd := -1
+	if opts.EnableWindowEntropy && n >= 48 {
+		nextWinEnd = 23
+		sc.Stats.MinWinEntropy = 8.0
+		sc.Stats.MaxWinEntropy = 0.0
+	}
+
+	decSketchCursor := 0
+	decTrackCursor := 0
+	decTrackReady := false
+	decSketchReady := false
+	needQuoteBracket := collectMorph || len(p.machines) > 1 || p.numFlags > 0 || p.numSlots > 0 || p.numRegs > 0 || p.numParallelDFAs > 0 || p.numSubMachines > 0
+	useC99 := p.hasC99Fast() && n >= c99MinBytes && n <= 0x7fffffff
+	c99SkipUntil := 0
+	cm := &p.machines[MachineMain]
+	curMach := MachineMain
+	sc.actx.sc = sc
+	sc.actx.tr = &sc.rawTrack
+	sc.actx.trackKind = TrackRaw
+	sc.actx.raw = data
+	sc.actx.trackBuf = data
+
+	for i := 0; i < n; i++ {
+		if useC99 && i >= c99SkipUntil && n-i >= c99MinChunk &&
+			sc.rawTrack.curMachine == MachineMain && len(sc.rawTrack.runners) == 0 &&
+			sc.rawTrack.activeDFAMask == 0 && sc.rawTrack.activeSubMask == 0 &&
+			!sc.sd.forked {
+			newI := p.runC99RawFast(
+				data, i, n, half, decLimit, winStep, &nextWinEnd,
+				collectMorph, roleLUT, needQuoteBracket, opts, sc, &rawTrimAcc,
+				&prevRole, &prevCase, &utf8State,
+				&roundDepth, &sqDepth, &curlyDepth, &bracketImb, &rawMaxNest,
+				&repeatAdj, &periodicAdj, &tokenSwitches, &caseFlips, &alphaAdj,
+			)
+			if newI-i < c99SkipBytes {
+				c99SkipUntil = newI + c99SkipBytes
+			}
+			if newI > i {
+				i = newI
+				if i >= n {
+					break
+				}
+			}
+		}
+
+		b := data[i]
+		rawTrimAcc.step(i, b)
+
+		// 1. Optional online morphology, UTF-8 DFA, roles, and bracket/quote state
+		if collectMorph {
+			freq[b]++
+			if roleLUT != nil {
+				role := int(roleLUT[b])
+				if i < half {
+					sc.Stats.HeadRoles[role]++
+				} else {
+					sc.Stats.TailRoles[role]++
+				}
+				if prevRole >= 0 {
+					sc.Stats.Trans[prevRole*6+role]++
+					if role != prevRole {
+						tokenSwitches++
+					}
+				}
+				prevRole = role
+			}
+			if i > 0 && b == data[i-1] {
+				repeatAdj++
+			}
+			if i >= 2 && ((i >= 3 && b == data[i-3]) || (b == data[i-2] && (b == '/' || b == '.'))) {
+				periodicAdj++
+			}
+			if b >= 0x80 || utf8State != 0 {
+				utf8State = stepUTF8State(utf8State, b)
+			}
+			mb := morphByteLUT[b]
+			if mb <= 2 {
+				if mb != 0 && prevCase != 0 {
+					alphaAdj++
+					if mb != prevCase {
+						caseFlips++
+					}
+				}
+				prevCase = mb
+			} else {
+				prevCase = 0
+				switch mb {
+				case 3: // '('
+					roundDepth++
+					if roundDepth > rawMaxNest {
+						rawMaxNest = roundDepth
+					}
+					sc.curBracketDepth++
+				case 4: // ')'
+					if roundDepth > 0 {
+						roundDepth--
+					} else {
+						bracketImb++
+					}
+					if sc.curBracketDepth > 0 {
+						sc.curBracketDepth--
+					}
+				case 5: // '['
+					sqDepth++
+					if sqDepth > rawMaxNest {
+						rawMaxNest = sqDepth
+					}
+					sc.curBracketDepth++
+				case 6: // ']'
+					if sqDepth > 0 {
+						sqDepth--
+					} else {
+						bracketImb++
+					}
+					if sc.curBracketDepth > 0 {
+						sc.curBracketDepth--
+					}
+				case 7: // '{'
+					curlyDepth++
+					if curlyDepth > rawMaxNest {
+						rawMaxNest = curlyDepth
+					}
+					sc.curBracketDepth++
+				case 8: // '}'
+					if curlyDepth > 0 {
+						curlyDepth--
+					} else {
+						bracketImb++
+					}
+					if sc.curBracketDepth > 0 {
+						sc.curBracketDepth--
+					}
+				case 9: // '\'', '"', '`'
+					if sc.curQuoteByte == 0 {
+						sc.curQuoteByte = b
+					} else if sc.curQuoteByte == b {
+						sc.curQuoteByte = 0
+					}
+				}
+			}
+		} else if needQuoteBracket {
+			if mb := morphByteLUT[b]; mb >= 3 {
+				switch mb {
+				case 9:
+					if sc.curQuoteByte == 0 {
+						sc.curQuoteByte = b
+					} else if sc.curQuoteByte == b {
+						sc.curQuoteByte = 0
+					}
+				case 3, 5, 7:
+					sc.curBracketDepth++
+				case 4, 6, 8:
+					if sc.curBracketDepth > 0 {
+						sc.curBracketDepth--
+					}
+				}
+			}
+		}
+
+		// 2. Online 24-B sliding window entropy
+		if i == nextWinEnd {
+			h := computeWin24EntropyBuf(data[i-23:i+1], &sc.win24Freq)
+			if h < sc.Stats.MinWinEntropy {
+				sc.Stats.MinWinEntropy = h
+			}
+			if h > sc.Stats.MaxWinEntropy {
+				sc.Stats.MaxWinEntropy = h
+			}
+			sc.Stats.HasWinEntropy = true
+			nextWinEnd += winStep
+		}
+
+		// 3. Online 12-d raw N-gram sketch
+		if opts.EnableSketch12 {
+			sc.rawSketch.push(b)
+		}
+
+		// 4. Causal TrackRaw tries + AC + Glushkov + Product/Parallel DFAs + TrackStates
+		preDFAMask := sc.rawTrack.activeDFAMask
+		preSubMask := sc.rawTrack.activeSubMask
+		if sc.rawTrack.hasPendingTrim && !trimWSLUT[b] {
+			sc.rawTrack.clearPendingTrim()
+		}
+
+		if sc.rawTrack.curMachine != curMach {
+			curMach = sc.rawTrack.curMachine
+			cm = &p.machines[curMach]
+		}
+		trieHandled := false
+		if (cm.rawSOITrie.enabled || cm.trimSOITrie.enabled || cm.solStrictTrie.enabled || cm.solIndentTrie.enabled) &&
+			(sc.rawTrack.inLeadTrim || sc.rawTrack.inLineIndent || ((b == '\n' || b == '\r') && (cm.solStrictTrie.enabled || cm.solIndentTrie.enabled)) || (sc.rawTrack.rawSOIState&sc.rawTrack.trimSOIState&sc.rawTrack.solStrictState&sc.rawTrack.solIndentState) != uint16(DeadDFAState)) {
+			if jOp, jTgt, hold := p.stepTrackTries(sc, &sc.rawTrack, TrackRaw, data, data, cm, i, b); jOp != jmpNone {
+				applyMachineJump(&sc.rawTrack, jOp, jTgt, len(p.machines))
+				if hold {
+					p.stepTrackByteSlow(sc, &sc.rawTrack, TrackRaw, data, data, i, 1)
+				}
+				trieHandled = true
+			}
+		}
+
+		if !trieHandled {
+			if cm.onAnyByte == nil && len(sc.rawTrack.runners) == 0 {
+				starterHit := (cm.starterMask[b>>6] & (uint64(1) << (b & 63))) != 0
+				if starterHit && (cm.starterAccept1Mask[b>>6]&(uint64(1)<<(b&63))) == 0 {
+					if i+1 >= n {
+						starterHit = false
+					} else {
+						bn := data[i+1]
+						starterHit = (cm.starterUnionNext[b][bn>>6] & (uint64(1) << (bn & 63))) != 0
+					}
+				}
+				if !starterHit {
+					var hasOut bool
+					if !cm.ac.use32 {
+						nxt := cm.ac.trans16[(sc.rawTrack.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+						sc.rawTrack.acState = int(nxt & 0x7fff)
+						hasOut = nxt >= 0x8000
+					} else {
+						nxt := cm.ac.trans32[(sc.rawTrack.acState<<int(cm.ac.alphaShift))|int(cm.ac.alphaMap[b])]
+						sc.rawTrack.acState = int(nxt & 0x7fffffff)
+						hasOut = nxt >= 0x80000000
+					}
+					if hasOut {
+						var postZW uint8
+						var hasPostZW bool
+						if p.fireACOutputs(sc, &sc.rawTrack, TrackRaw, data, data, cm, i, &postZW, &hasPostZW) {
+							p.stepTrackByteSlow(sc, &sc.rawTrack, TrackRaw, data, data, i, 1)
+						}
+					}
+				} else {
+					p.stepTrackByteSlow(sc, &sc.rawTrack, TrackRaw, data, data, i, 0)
+				}
+			} else {
+				p.stepTrackByteSlow(sc, &sc.rawTrack, TrackRaw, data, data, i, 0)
+			}
+		}
+
+		if sc.rawTrack.activeProdMask != 0 || preDFAMask != 0 || preSubMask != 0 {
+			p.stepTrackExtras(sc, &sc.rawTrack, TrackRaw, data, data, i, b, preDFAMask, preSubMask)
+		}
+
+		// 4b. Track Base64/JWT after stepTrackByte so code-fence provenance reflects any opening fence at i
+		if opts.EnableBase64Peek && i < decLimit {
+			if !(b64BodyLUT[b] && sc.b64State.curStart >= 0 && sc.b64State.curPad == 0 && !sc.b64State.jwtActive && sc.b64State.jwtPos == 0 && (b != 'e' || i+2 >= decLimit || data[i+1] != 'y' || data[i+2] != 'J')) {
+				sc.b64State.step(b, i, (sc.rawTrack.ctx&CtxCodeFenceMask) != 0)
+			}
+		}
+
+		// 5. Inline multi-layer streaming decoding + TrackDecoded with 384B lookahead lag
+		if opts.EnableInlineDecode && i < decLimit {
+			if !sc.sd.forked {
+				if escapeCandLUT[b] {
+					sc.sd.stepRawByte(data, i, sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
+				} else if b == ' ' {
+					sc.sd.seenSpace = true
+				}
+			} else {
+				sc.sd.stepRawByte(data, i, sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
+			}
+			if sc.sd.normOut > decSketchCursor {
+				if opts.EnableSketch12 {
+					if !decSketchReady {
+						sc.decSketch.reset()
+						decSketchReady = true
+					}
+					for k := decSketchCursor; k < sc.sd.normOut; k++ {
+						sc.decSketch.push(sc.normBuf[k])
+					}
+				}
+				decSketchCursor = sc.sd.normOut
+			}
+			if decTrackCursor < sc.sd.normOut-decLookaheadLag {
+				sc.Stats.HasDecoded = true
+				sc.statsDirtyNorm = true
+				if !decTrackReady {
+					sc.decTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+					decTrackReady = true
+				}
+				normView := sc.normBuf[:sc.sd.normOut]
+				for decTrackCursor < sc.sd.normOut-decLookaheadLag {
+					p.stepTrackByte(sc, &sc.decTrack, TrackDecoded, data, normView, decTrackCursor)
+					decTrackCursor++
+				}
+			}
+		}
+	}
+
+	sc.Stats.RawTrim = rawTrimAcc.finish(n)
+
+	// EOF finalization: morphology reduction over 256 buckets + RawTrack
+	if collectMorph {
+		for c := 0; c < 256; c++ {
+			cnt := int(freq[c])
+			freq[c] = 0
+			if cnt == 0 {
+				sc.Stats.Freq[c] = 0
+				continue
+			}
+			sc.Stats.RawByteMask[c>>6] |= uint64(1) << (uint(c) & 63)
+			if cnt > 0xffff {
+				sc.Stats.Freq[c] = 0xffff
+			} else {
+				sc.Stats.Freq[c] = uint16(cnt)
+			}
+			switch {
+			case c >= '0' && c <= '9':
+				sc.Stats.Digits += cnt
+				sc.Stats.HexChars += cnt
+				sc.Stats.B64Chars += cnt
+			case c >= 'a' && c <= 'z':
+				sc.Stats.Alphas += cnt
+				sc.Stats.Lowers += cnt
+				if c <= 'f' {
+					sc.Stats.HexChars += cnt
+				}
+				sc.Stats.B64Chars += cnt
+				if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
+					sc.Stats.Vowels += cnt
+				}
+			case c >= 'A' && c <= 'Z':
+				sc.Stats.Alphas += cnt
+				sc.Stats.Uppers += cnt
+				if c <= 'F' {
+					sc.Stats.HexChars += cnt
+				}
+				sc.Stats.B64Chars += cnt
+				if c == 'A' || c == 'E' || c == 'I' || c == 'O' || c == 'U' {
+					sc.Stats.Vowels += cnt
+				}
+			case c == ' ':
+				sc.Stats.Spaces += cnt
+			case c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
+				sc.Stats.Spaces += cnt
+				sc.Stats.WeirdSpaces += cnt
+			case c < 0x20 || c == 0x7f:
+				sc.Stats.Ctrls += cnt
+			case c >= 0x80:
+				sc.Stats.HighBytes += cnt
+			default:
+				sc.Stats.Symbols += cnt
+				sc.Stats.DistinctSyms++
+				switch c {
+				case '+', '=', '-', '_':
+					sc.Stats.B64Chars += cnt
+				case '/':
+					sc.Stats.B64Chars += cnt
+					sc.Stats.Slashes += cnt
+				case '\\':
+					sc.Stats.Backslashes += cnt
+				case '\'':
+					sc.Stats.QuotesSingle += cnt
+				case '"':
+					sc.Stats.QuotesDouble += cnt
+				case '`':
+					sc.Stats.QuotesTick += cnt
+				}
+			}
+		}
+		sc.Stats.RepeatAdj = repeatAdj
+		sc.Stats.PeriodicAdj = periodicAdj
+		sc.Stats.TokenSwitches = tokenSwitches
+		sc.Stats.CaseFlips = caseFlips
+		sc.Stats.AlphaAdj = alphaAdj
+		sc.Stats.RawMaxBracketNest = rawMaxNest
+		sc.Stats.ValidUTF8 = utf8State == 0
+		sc.Stats.RawBracketImb = bracketImb + roundDepth + sqDepth + curlyDepth
+		sc.Stats.LexUnclosedQuote = (sc.Stats.QuotesSingle&1) == 1 || (sc.Stats.QuotesDouble&1) == 1 || (sc.Stats.QuotesTick&1) == 1
+		sc.Stats.LexBracketImb = sc.Stats.RawBracketImb
+	}
+	if opts.EnableSketch12 {
+		sc.rawSketch.finish(&sc.Stats.RawSketch12)
+	}
+	p.finalizeTrackEOF(sc, &sc.rawTrack, TrackRaw, data, data)
+	sc.Stats.HasFences = sc.rawTrack.totalFenceToggles > 0 ||
+		(initCtx&CtxCodeFenceMask) != 0 ||
+		(sc.rawTrack.ctx&CtxCodeFenceMask) != 0
+
+	// Drain remaining inline decoder stages & execute TrackDecoded through NormLen
+	if opts.EnableInlineDecode {
+		sc.sd.finish(sc.normBuf, sc.normRawFrom, sc.normRawTo, &sc.Stats)
+		if sc.Stats.HasDecoded {
+			sc.statsDirtyNorm = true
+			if opts.EnableSketch12 {
+				if !decSketchReady {
+					sc.decSketch.reset()
+					decSketchReady = true
+				}
+				for k := decSketchCursor; k < sc.Stats.NormLen; k++ {
+					sc.decSketch.push(sc.normBuf[k])
+				}
+				sc.decSketch.finish(&sc.Stats.NormSketch12)
+			}
+			if !decTrackReady {
+				sc.decTrack.reset(nc, ns, initCtx, p, opts.SkipSubMachines)
+				decTrackReady = true
+			}
+			normView := sc.normBuf[:sc.Stats.NormLen]
+			for decTrackCursor < sc.Stats.NormLen {
+				p.stepTrackByte(sc, &sc.decTrack, TrackDecoded, data, normView, decTrackCursor)
+				decTrackCursor++
+			}
+			p.finalizeTrackEOF(sc, &sc.decTrack, TrackDecoded, data, normView)
+			if sc.decTrack.totalFenceToggles > 0 || (sc.decTrack.ctx&CtxCodeFenceMask) != 0 {
+				sc.Stats.HasFences = true
+			}
+		}
+	}
+
+	// Finalize Base64/JWT extraction & execute TrackBase64 + B64Sketch12
+	if opts.EnableBase64Peek {
+		allB64Fenced := sc.b64State.finish(data, decLimit, &sc.b64Buf, &sc.Stats)
+		if sc.Stats.B64Len > 0 {
+			sc.b64Track.reset(nc, ns, 0, p, opts.SkipSubMachines)
+			if allB64Fenced {
+				sc.b64Track.ctx = CtxMarkdownFence
+			} else {
+				sc.b64Track.ctx = 0
+			}
+			b64Slice := sc.b64Buf[:sc.Stats.B64Len]
+			if opts.EnableSketch12 {
+				sc.b64Sketch.reset()
+				for _, bb := range b64Slice {
+					sc.b64Sketch.push(bb)
+				}
+				sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
+			}
+			for bi := 0; bi < len(b64Slice); bi++ {
+				p.stepTrackByte(sc, &sc.b64Track, TrackBase64, data, b64Slice, bi)
+			}
+			p.finalizeTrackEOF(sc, &sc.b64Track, TrackBase64, data, b64Slice)
+		}
+	}
+
+	if !opts.SkipLegacyMaterialize {
+		p.materializeLegacyOutputs(sc)
+	}
+	return sc.rawTrack.ctx, nil
+}
+
+func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
+	st := &sc.Stats
+	st.BytesTotal = bytesTotal
+	if sc.statsDirtyMorph {
+		if !opts.CollectMorphology {
+			st.Freq = [256]uint16{}
+			sc.statsDirtyMorph = false
+		}
+		st.Digits = 0
+		st.Alphas = 0
+		st.Uppers = 0
+		st.Lowers = 0
+		st.HexChars = 0
+		st.B64Chars = 0
+		st.Spaces = 0
+		st.WeirdSpaces = 0
+		st.Ctrls = 0
+		st.HighBytes = 0
+		st.Symbols = 0
+		st.DistinctSyms = 0
+		st.Slashes = 0
+		st.Backslashes = 0
+		st.QuotesSingle = 0
+		st.QuotesDouble = 0
+		st.QuotesTick = 0
+		st.Vowels = 0
+		st.CaseFlips = 0
+		st.AlphaAdj = 0
+		st.RepeatAdj = 0
+		st.PeriodicAdj = 0
+		st.TokenSwitches = 0
+		st.RawMaxBracketNest = 0
+		st.RawBracketImb = 0
+		st.LexUnclosedQuote = false
+		st.LexBracketImb = 0
+		st.RawByteMask = [4]uint64{}
+	}
+	if sc.statsDirtyRoles {
+		st.HeadRoles = [6]int{}
+		st.TailRoles = [6]int{}
+		st.Trans = [36]int{}
+		if !opts.CollectMorphology || opts.RoleLUT == nil {
+			sc.statsDirtyRoles = false
+		}
+	}
+	if sc.statsDirtyNorm || st.URLEncBytes != 0 || st.HTMLEntCount != 0 || st.HexUniEsc != 0 || st.EvasionUnicodeHits != 0 || st.CommentHits != 0 || st.NullBytes != 0 || st.NestedLayers != 0 {
+		st.HasDecoded = false
+		st.NormLen = 0
+		st.URLEncBytes = 0
+		st.HTMLEntCount = 0
+		st.HexUniEsc = 0
+		st.EvasionUnicodeHits = 0
+		st.CommentHits = 0
+		st.NullBytes = 0
+		st.NestedLayers = 0
+		st.NormDigits = 0
+		st.NormAlphas = 0
+		st.NormVowels = 0
+		st.NormBlanks = 0
+		st.NormSpaces = 0
+		st.NormNewlines = 0
+		st.NormSlashes = 0
+		st.NormHighBytes = 0
+		st.NormSymbols = 0
+		st.NormByteMask = [4]uint64{}
+		st.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+		sc.statsDirtyNorm = false
+	} else {
+		st.HasDecoded = false
+		st.NormLen = 0
+		st.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+	}
+	if sc.statsDirtySketch {
+		st.RawSketch12 = [12]float32{}
+		st.NormSketch12 = [12]float32{}
+		st.B64Sketch12 = [12]float32{}
+		if !opts.EnableSketch12 {
+			sc.statsDirtySketch = false
+		}
+	}
+	st.HasFences = false
+	st.ValidUTF8 = true
+	st.NormValidUTF8 = true
+	st.HasWinEntropy = false
+	st.MinWinEntropy = 0
+	st.MaxWinEntropy = 0
+	st.B64Len = 0
+	st.RawTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+}
+
+func (p *Program) materializeLegacyOutputs(sc *Scratch) {
+	nc := p.numChains
+	hasDec := sc.Stats.HasDecoded
+	hasB64 := sc.Stats.B64Len > 0
+
+	if !hasDec && !hasB64 {
+		copy(sc.ChainDepth[:nc], sc.rawTrack.chainDepth[:nc])
+		copy(sc.ChainHits[:nc], sc.rawTrack.chainHits[:nc])
+		copy(sc.UnfencedDepth[:nc], sc.rawTrack.unfencedDepth[:nc])
+		copy(sc.UnfencedHits[:nc], sc.rawTrack.unfencedHits[:nc])
+		copy(sc.FencedHits[:nc], sc.rawTrack.fencedHits[:nc])
+		copy(sc.UnfencedSpanFrom[:nc], sc.rawTrack.unfencedSpanFrom[:nc])
+		copy(sc.UnfencedSpanTo[:nc], sc.rawTrack.unfencedSpanTo[:nc])
+		sc.CatHits = sc.rawTrack.catHits
+		sc.Bigram = sc.rawTrack.bigram
+		sc.TotalFenceToggles = sc.rawTrack.totalFenceToggles
+		return
+	}
+
+	sc.TotalFenceToggles = sc.rawTrack.totalFenceToggles
+	for cid := 0; cid < nc; cid++ {
+		cd := sc.rawTrack.chainDepth[cid]
+		ud := sc.rawTrack.unfencedDepth[cid]
+		ch := int(sc.rawTrack.chainHits[cid])
+		uh := int(sc.rawTrack.unfencedHits[cid])
+		fh := int(sc.rawTrack.fencedHits[cid])
+		sf := sc.rawTrack.unfencedSpanFrom[cid]
+		st := sc.rawTrack.unfencedSpanTo[cid]
+
+		if hasDec {
+			if sc.decTrack.chainDepth[cid] > cd {
+				cd = sc.decTrack.chainDepth[cid]
+			}
+			if sc.decTrack.unfencedDepth[cid] > ud {
+				ud = sc.decTrack.unfencedDepth[cid]
+				if sc.decTrack.unfencedSpanFrom[cid] >= 0 && sc.decTrack.unfencedSpanTo[cid] > sc.decTrack.unfencedSpanFrom[cid] {
+					rf, rt := sc.NormRawRange(int(sc.decTrack.unfencedSpanFrom[cid]), int(sc.decTrack.unfencedSpanTo[cid]))
+					sf, st = int32(rf), int32(rt)
+				}
+			} else if sf < 0 && sc.decTrack.unfencedSpanFrom[cid] >= 0 && sc.decTrack.unfencedSpanTo[cid] > sc.decTrack.unfencedSpanFrom[cid] {
+				rf, rt := sc.NormRawRange(int(sc.decTrack.unfencedSpanFrom[cid]), int(sc.decTrack.unfencedSpanTo[cid]))
+				sf, st = int32(rf), int32(rt)
+			}
+			ch += int(sc.decTrack.chainHits[cid])
+			uh += int(sc.decTrack.unfencedHits[cid])
+			fh += int(sc.decTrack.fencedHits[cid])
+		}
+		if hasB64 {
+			if sc.b64Track.chainDepth[cid] > cd {
+				cd = sc.b64Track.chainDepth[cid]
+			}
+			if sc.b64Track.unfencedDepth[cid] > ud {
+				ud = sc.b64Track.unfencedDepth[cid]
+			}
+			ch += int(sc.b64Track.chainHits[cid])
+			uh += int(sc.b64Track.unfencedHits[cid])
+			fh += int(sc.b64Track.fencedHits[cid])
+		}
+
+		if ch > 0xffff {
+			ch = 0xffff
+		}
+		if uh > 0xffff {
+			uh = 0xffff
+		}
+		if fh > 0xffff {
+			fh = 0xffff
+		}
+		sc.ChainDepth[cid] = cd
+		sc.UnfencedDepth[cid] = ud
+		sc.ChainHits[cid] = uint16(ch)
+		sc.UnfencedHits[cid] = uint16(uh)
+		sc.FencedHits[cid] = uint16(fh)
+		sc.UnfencedSpanFrom[cid] = sf
+		sc.UnfencedSpanTo[cid] = st
+	}
+
+	sc.CatHits = sc.rawTrack.catHits
+	sc.Bigram = sc.rawTrack.bigram
+	if hasDec {
+		for r := 0; r < MaxCategories; r++ {
+			if v := int(sc.CatHits[r]) + int(sc.decTrack.catHits[r]); v > 0xffff {
+				sc.CatHits[r] = 0xffff
+			} else {
+				sc.CatHits[r] = uint16(v)
+			}
+			for col := 0; col < MaxCategories; col++ {
+				if sc.decTrack.bigram[r][col] > sc.Bigram[r][col] {
+					sc.Bigram[r][col] = sc.decTrack.bigram[r][col]
+				}
+			}
+		}
+	}
+	if hasB64 {
+		for r := 0; r < MaxCategories; r++ {
+			if v := int(sc.CatHits[r]) + int(sc.b64Track.catHits[r]); v > 0xffff {
+				sc.CatHits[r] = 0xffff
+			} else {
+				sc.CatHits[r] = uint16(v)
+			}
+			for col := 0; col < MaxCategories; col++ {
+				if sc.b64Track.bigram[r][col] > sc.Bigram[r][col] {
+					sc.Bigram[r][col] = sc.b64Track.bigram[r][col]
+				}
+			}
+		}
+	}
+}
