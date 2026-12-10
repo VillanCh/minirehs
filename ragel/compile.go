@@ -7,6 +7,7 @@ import (
 	"regexp/syntax"
 	"sort"
 	"strings"
+	"unsafe"
 
 	"github.com/yaklang/minirehs"
 )
@@ -48,6 +49,7 @@ type compiledStep struct {
 type Program struct {
 	db            minirehs.Database
 	info          minirehs.DatabaseInfo
+	cProg         unsafe.Pointer
 	machines      []compiledMachine
 	maxGlushkov   int
 	numFlags      int
@@ -145,8 +147,9 @@ func (p *Program) Info() minirehs.DatabaseInfo {
 	return p.db.Info()
 }
 
-// Close releases the underlying native minirehs.Database resources.
+// Close releases the underlying native minirehs.Database and C99 fast-kernel resources.
 func (p *Program) Close() error {
+	p.freeC99Fast()
 	if p.db != nil {
 		return p.db.Close()
 	}

@@ -66,8 +66,7 @@ func (sa *sketchAccum) reset() {
 	sa.acc = [12]float32{}
 }
 
-func (sa *sketchAccum) push(rawByte byte) {
-	lb := asciiLowerLUT[rawByte]
+func (sa *sketchAccum) pushWarmup(lb byte) {
 	switch sa.cnt {
 	case 0:
 		sa.b0 = lb
@@ -75,33 +74,40 @@ func (sa *sketchAccum) push(rawByte byte) {
 	case 1:
 		sa.b1 = lb
 		sa.cnt = 2
-	case 2:
+	default:
 		sa.g3 = (uint64(sa.b0) << 16) | (uint64(sa.b1) << 8) | uint64(lb)
 		sa.cnt = 3
-	default:
-		g3 := sa.g3
-		h := (g3 ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
-		h ^= h >> 27
-		h *= 0x94d049bb133111eb
-		h ^= h >> 31
-		bucket := int(h % 12)
-		if (h>>5)&1 == 0 {
-			sa.acc[bucket] += 1.0
-		} else {
-			sa.acc[bucket] -= 1.0
-		}
-		g4 := (g3 << 8) | uint64(lb)
-		h4 := (g4 ^ 0x9e3779b97f4a7c15) * 0x94d049bb133111eb
-		h4 ^= h4 >> 29
-		b4 := int(h4 % 12)
-		if (h4>>6)&1 == 0 {
-			sa.acc[b4] += 0.75
-		} else {
-			sa.acc[b4] -= 0.75
-		}
-		sa.g3 = g4 & 0xffffff
-		sa.cnt++
 	}
+}
+
+func (sa *sketchAccum) push(rawByte byte) {
+	lb := asciiLowerLUT[rawByte]
+	if sa.cnt < 3 {
+		sa.pushWarmup(lb)
+		return
+	}
+	g3 := sa.g3
+	h := (g3 ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	bucket := int(h % 12)
+	if (h>>5)&1 == 0 {
+		sa.acc[bucket] += 1.0
+	} else {
+		sa.acc[bucket] -= 1.0
+	}
+	g4 := (g3 << 8) | uint64(lb)
+	h4 := (g4 ^ 0x9e3779b97f4a7c15) * 0x94d049bb133111eb
+	h4 ^= h4 >> 29
+	b4 := int(h4 % 12)
+	if (h4>>6)&1 == 0 {
+		sa.acc[b4] += 0.75
+	} else {
+		sa.acc[b4] -= 0.75
+	}
+	sa.g3 = g4 & 0xffffff
+	sa.cnt++
 }
 
 func (sa *sketchAccum) finish(dst *[12]float32) {
@@ -164,6 +170,11 @@ func init() {
 
 func computeWin24Entropy(seg []byte) float64 {
 	var f [256]uint8
+	return computeWin24EntropyBuf(seg, &f)
+}
+
+func computeWin24EntropyBuf(seg []byte, f *[256]uint8) float64 {
+	_ = seg[23]
 	var touched [24]byte
 	nt := 0
 	for j := 0; j < 24; j++ {
@@ -177,7 +188,8 @@ func computeWin24Entropy(seg []byte) float64 {
 	var sum float64
 	for k := 0; k < nt; k++ {
 		b := touched[k]
-		c := int(f[b])
+		c := f[b]
+		f[b] = 0
 		if c > 1 {
 			sum += winEntropyCLog2CLUT[c]
 		}
@@ -1590,7 +1602,7 @@ func (ta *trimAccum) step(i int, b byte) {
 	if ta.firstNonWS < 0 {
 		ta.firstNonWS = i
 		ta.firstByte = b
-	} else {
+	} else if (ta.blanksSeen | ta.nlSeen) != 0 {
 		ta.blanksCommitted += ta.blanksSeen
 		ta.nlCommitted += ta.nlSeen
 		ta.blanksSeen = 0

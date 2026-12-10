@@ -22,9 +22,11 @@ type slotDelta struct {
 }
 
 type guardSpec struct {
-	kind    guardKind
-	argByte byte
-	argMask [4]uint64
+	kind     guardKind
+	argByte  byte
+	argReg   RegID
+	argLimit int32
+	argMask  [4]uint64
 }
 
 // patBinding represents one logical trigger action bound to a physical pattern in a sub-machine.
@@ -2559,7 +2561,13 @@ func unwrapRuleModifiers(e Expr) (Expr, unwrappedRuleProps) {
 			e = x.inner
 		case *guardWrapExpr:
 			if x.kind != guardNone {
-				props.guards = append(props.guards, guardSpec{kind: x.kind, argByte: x.argByte, argMask: x.argMask})
+				props.guards = append(props.guards, guardSpec{
+					kind:     x.kind,
+					argByte:  x.argByte,
+					argReg:   x.argReg,
+					argLimit: x.argLimit,
+					argMask:  x.argMask,
+				})
 			}
 			e = x.inner
 		case *catWrapExpr:
@@ -3350,7 +3358,7 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		}
 	}
 
-	return &Program{
+	prog := &Program{
 		info:               info,
 		machines:           machines,
 		maxGlushkov:        maxGlushkov,
@@ -3381,7 +3389,9 @@ func (b *Builder) compileStreaming(opts ...minirehs.Option) (*Program, error) {
 		patMeta:            cs.metas,
 		entryTable:         entryTable,
 		advanceTable:       advanceTable,
-	}, nil
+	}
+	prog.initC99Fast()
+	return prog, nil
 }
 
 // compileExprInto helper wrapper just to keep local string check quiet if unused

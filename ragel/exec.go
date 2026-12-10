@@ -49,8 +49,15 @@ type Scratch struct {
 	rawSketch       sketchAccum
 	decSketch       sketchAccum
 	b64Sketch       sketchAccum
-	b64State        b64Tracker
-	actx            ActionCtx
+	b64State         b64Tracker
+	actx             ActionCtx
+	rawFreq          [256]uint32
+	win24Freq        [256]uint8
+	cgo              cgoScratch
+	statsDirtyMorph  bool
+	statsDirtyRoles  bool
+	statsDirtyNorm   bool
+	statsDirtySketch bool
 }
 
 // NewScratch allocates a reusable per-goroutine Scratch bound to this Program.

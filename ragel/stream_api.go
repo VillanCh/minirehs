@@ -135,6 +135,7 @@ const (
 	guardPrevBoundary
 	guardNextBoundary
 	guardNextNot
+	guardOffsetBelowReg
 )
 
 type flagWrapExpr struct {
@@ -160,10 +161,12 @@ type actionWrapExpr struct {
 func (*actionWrapExpr) isRagelExpr() {}
 
 type guardWrapExpr struct {
-	kind    guardKind
-	argByte byte
-	argMask [4]uint64
-	inner   Expr
+	kind     guardKind
+	argByte  byte
+	argReg   RegID
+	argLimit int32
+	argMask  [4]uint64
+	inner    Expr
 }
 
 func (*guardWrapExpr) isRagelExpr() {}
@@ -616,6 +619,15 @@ func (b *Builder) GuardNextBoundary(mask [4]uint64, e Expr) Expr {
 	return &guardWrapExpr{kind: guardNextBoundary, argMask: mask, inner: e}
 }
 
+// GuardOffsetBelowReg constrains e to match only when MatchStart() < limit, where limit is
+// regs[reg] if regs[reg] > 0, or defaultLimit otherwise.
+func (b *Builder) GuardOffsetBelowReg(reg RegID, defaultLimit int32, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardOffsetBelowReg, argReg: reg, argLimit: defaultLimit, inner: e}
+}
+
 func (b *Builder) ensureMachine(id MachineID) *machineSpec {
 	for len(b.machines) <= int(id) {
 		mid := MachineID(len(b.machines))
@@ -834,13 +846,15 @@ func (mb *MachineBuilder) OnEOF(fn ActionFunc) {
 // StreamOptions configures optional inline decoding, morphology statistics, window entropy,
 // and N-gram sketch collection during a single-pass Program.ScanStream execution.
 type StreamOptions struct {
-	EnableInlineDecode  bool
-	MaxDecodeBytes      int
-	EnableBase64Peek    bool
-	CollectMorphology   bool
-	RoleLUT             *[256]uint8
-	EnableWindowEntropy bool
-	EnableSketch12      bool
+	EnableInlineDecode    bool
+	MaxDecodeBytes        int
+	EnableBase64Peek      bool
+	CollectMorphology     bool
+	RoleLUT               *[256]uint8
+	EnableWindowEntropy   bool
+	EnableSketch12        bool
+	SkipSubMachines       uint64
+	SkipLegacyMaterialize bool
 }
 
 // StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
@@ -1119,6 +1133,7 @@ func (c *ActionCtx) SetFlag(f FlagID) {
 		if (c.tr.ctx & CtxCodeFenceMask) == 0 {
 			c.tr.unfFlags[w] |= bit
 		}
+		c.tr.dirtyFlagWords |= uint32(1) << w
 	}
 }
 func (c *ActionCtx) ClearFlag(f FlagID) {
@@ -1140,16 +1155,19 @@ func (c *ActionCtx) Flag(f FlagID) bool { return c.HasFlag(f) }
 func (c *ActionCtx) AddSlot(s SlotID, delta int32) {
 	if int(s) < MaxSlots {
 		c.tr.slots[s] += delta
+		c.tr.dirtySlotMask[s>>6] |= uint64(1) << (s & 63)
 	}
 }
 func (c *ActionCtx) SetSlot(s SlotID, val int32) {
 	if int(s) < MaxSlots {
 		c.tr.slots[s] = val
+		c.tr.dirtySlotMask[s>>6] |= uint64(1) << (s & 63)
 	}
 }
 func (c *ActionCtx) SetSlotMax(s SlotID, val int32) {
 	if int(s) < MaxSlots && val > c.tr.slots[s] {
 		c.tr.slots[s] = val
+		c.tr.dirtySlotMask[s>>6] |= uint64(1) << (s & 63)
 	}
 }
 func (c *ActionCtx) Slot(s SlotID) int32 {
@@ -1168,16 +1186,19 @@ func (c *ActionCtx) Reg(r RegID) int32 {
 func (c *ActionCtx) SetReg(r RegID, val int32) {
 	if int(r) < MaxRegs {
 		c.tr.regs[r] = val
+		c.tr.dirtyRegMask[r>>6] |= uint64(1) << (r & 63)
 	}
 }
 func (c *ActionCtx) AddReg(r RegID, delta int32) {
 	if int(r) < MaxRegs {
 		c.tr.regs[r] += delta
+		c.tr.dirtyRegMask[r>>6] |= uint64(1) << (r & 63)
 	}
 }
 func (c *ActionCtx) SetRegMax(r RegID, val int32) {
 	if int(r) < MaxRegs && val > c.tr.regs[r] {
 		c.tr.regs[r] = val
+		c.tr.dirtyRegMask[r>>6] |= uint64(1) << (r & 63)
 	}
 }
 
@@ -1531,6 +1552,19 @@ func (sc *Scratch) TrackTotalFenceToggles(tr TrackKind) uint16 {
 		return 0
 	}
 	return t.totalFenceToggles
+}
+
+// TrackActiveChainMask returns a 64-bit mask of ChainIDs (0..63) that recorded any
+// step progression or completion on track tr. When numChains > 64, returns ^uint64(0).
+func (sc *Scratch) TrackActiveChainMask(tr TrackKind) uint64 {
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return 0
+	}
+	if len(t.chainHits) > 64 {
+		return ^uint64(0)
+	}
+	return t.dirtyChainMask
 }
 
 // utf8CheckRuneLen keeps unused-import quiet if needed; incremental UTF-8 uses Bjoern Hoehrmann's DFA in stream_decode.go.
