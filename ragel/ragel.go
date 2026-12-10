@@ -124,13 +124,25 @@ type chainSpec struct {
 // Builder accumulates shared atomic operators, context gates, and named multi-step
 // operator chains before compiling them into a single immutable *Program.
 type Builder struct {
-	chains []chainSpec
-	gates  []gateSpec
+	chains          []chainSpec
+	gates           []gateSpec
+	machines        []machineSpec
+	numFlags        int
+	flagNames       []string
+	numSlots        int
+	slotNames       []string
+	numRegs         int
+	regNames        []string
+	parallelDFAs    []parallelDFASpec
+	trackStateSpecs []trackStateSpec
+	modules         []string
 }
 
 // NewBuilder creates an empty Ragel-style operator chain compiler builder.
 func NewBuilder() *Builder {
-	return &Builder{}
+	return &Builder{
+		machines: []machineSpec{{id: MachineMain, name: "main"}},
+	}
 }
 
 // Lit constructs a case-sensitive literal operator.

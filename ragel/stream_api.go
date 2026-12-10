@@ -1,0 +1,1537 @@
+package ragel
+
+import (
+	"unicode/utf8"
+
+	"github.com/yaklang/minirehs"
+)
+
+const (
+	// MachineMain is the default root state machine entered at offset 0.
+	MachineMain MachineID = 0
+	// MaxCallStack bounds nested FCall / FRet machine invocations per track (zero heap allocs).
+	MaxCallStack = 16
+
+	// MaxFlags is the number of compile-time Ragel FlagID bits tracked per scan.
+	MaxFlags  = 1024
+	FlagWords = MaxFlags / 64
+
+	// MaxPendingFlags caps per-machine ExactTrimFlag and TrimSuffixFlag registrations.
+	MaxPendingFlags  = 128
+	PendingFlagWords = MaxPendingFlags / 64
+
+	// MaxSlots is the number of compile-time Ragel int32 SlotID counters/scores per scan.
+	MaxSlots = 128
+
+	// MaxRegs is the number of compile-time Ragel int32 RegID scratch registers per track.
+	MaxRegs = 128
+
+	// MaxParallelDFAs bounds independent declarative ParallelDFAs per Program.
+	MaxParallelDFAs = 64
+
+	// MaxSubMachines bounds registered per-track TrackState sub-machines per Program.
+	MaxSubMachines = 64
+
+	// DeadDFAState is the canonical sink state for parallel and prefix-trie DFAs.
+	DeadDFAState DFAState = 0xffff
+
+	// DFAStart is the initial entry state of every ParallelDFA.
+	DFAStart DFAState = 0
+
+	// DefaultMaxDecodeBytes caps inline multi-layer canonical decoding when StreamOptions.MaxDecodeBytes == 0.
+	DefaultMaxDecodeBytes = 8192
+)
+
+// MachineID identifies a named Ragel sub-machine within a compiled *Program.
+type MachineID uint16
+
+// FlagID identifies a registered boolean bit flag [0..MaxFlags-1] inside Scratch.
+type FlagID uint16
+
+// SlotID identifies a registered int32 counter/score slot [0..MaxSlots-1] inside Scratch.
+type SlotID uint16
+
+// RegID identifies a registered int32 per-track register [0..MaxRegs-1] inside Scratch.
+type RegID uint16
+
+// DFAID identifies a registered ParallelDFA [0..MaxParallelDFAs-1] inside *Program.
+type DFAID uint16
+
+// SubMachineID identifies a registered stateful TrackState [0..MaxSubMachines-1] inside *Program.
+type SubMachineID uint16
+
+// DFAState identifies a state within a ParallelDFA (0 = start, DeadDFAState = permanent sink).
+type DFAState uint16
+
+// TrackKind identifies which byte stream track emitted a match or action callback.
+type TrackKind uint8
+
+const (
+	TrackRaw     TrackKind = 0
+	TrackDecoded TrackKind = 1
+	TrackBase64  TrackKind = 2
+)
+
+// PrefixMode selects where a declarative prefix-tree rule is anchored.
+type PrefixMode uint8
+
+const (
+	// PrefixSOI anchors strictly at track byte offset 0.
+	PrefixSOI PrefixMode = 0
+	// PrefixTrimSOI anchors strictly at the first non-whitespace byte (after leading spaces/tabs/newlines).
+	PrefixTrimSOI PrefixMode = 1
+)
+
+// ActionFunc is a compiled Ragel callback invoked synchronously when its attached rule matches,
+// or on byte/EOF hooks inside a sub-machine. Callbacks run inline in causal byte order with 0 allocs.
+type ActionFunc func(ctx *ActionCtx)
+
+// TrackState defines a typed, zero-allocation per-track state machine whose instance
+// is allocated once inside Scratch and stepped synchronously in causal byte order.
+type TrackState interface {
+	Reset()
+	Step(ctx *ActionCtx, b byte) (keepActive bool)
+	OnEOF(ctx *ActionCtx)
+}
+
+type trackStateSpec struct {
+	id        SubMachineID
+	name      string
+	autoStart bool
+	factory   func() TrackState
+}
+
+// Module represents a self-contained declarative Ragel rule unit that can be merged
+// with other modules into a single compiled *Program via Builder.Module or CompileMerged.
+type Module interface {
+	Name() string
+	Register(b *Builder)
+}
+
+// ModuleFunc adapts a plain function into a declarative Ragel Module.
+type ModuleFunc struct {
+	ModuleName string
+	Build      func(b *Builder)
+}
+
+func (m ModuleFunc) Name() string { return m.ModuleName }
+func (m ModuleFunc) Register(b *Builder) {
+	if m.Build != nil {
+		m.Build(b)
+	}
+}
+
+type guardKind uint8
+
+const (
+	guardNone guardKind = iota
+	guardLineStart
+	guardNewlineStart
+	guardExactLineStart
+	guardPrevNot
+	guardNotEntitySemicolon
+	guardPrevInSet
+	guardNextInSet
+	guardPrevBoundary
+	guardNextBoundary
+	guardNextNot
+)
+
+type flagWrapExpr struct {
+	flag  FlagID
+	inner Expr
+}
+
+func (*flagWrapExpr) isRagelExpr() {}
+
+type countWrapExpr struct {
+	slot  SlotID
+	delta int32
+	inner Expr
+}
+
+func (*countWrapExpr) isRagelExpr() {}
+
+type actionWrapExpr struct {
+	fn    ActionFunc
+	inner Expr
+}
+
+func (*actionWrapExpr) isRagelExpr() {}
+
+type guardWrapExpr struct {
+	kind    guardKind
+	argByte byte
+	argMask [4]uint64
+	inner   Expr
+}
+
+func (*guardWrapExpr) isRagelExpr() {}
+
+type prefixRuleSpec struct {
+	mode      PrefixMode
+	caseless  bool
+	exactTrim bool
+	hasFlag   bool
+	flag      FlagID
+	fn        ActionFunc
+	lits      []string
+}
+
+type linePrefixRuleSpec struct {
+	allowLeadingWS bool
+	caseless       bool
+	hasFlag        bool
+	flag           FlagID
+	fn             ActionFunc
+	lits           []string
+}
+
+type trimSuffixRuleSpec struct {
+	caseless bool
+	flag     FlagID
+	lits     []string
+}
+
+type dfaEffectOp uint8
+
+const (
+	dfaEffNone dfaEffectOp = iota
+	dfaEffSetFlag
+	dfaEffClearFlag
+	dfaEffAddSlot
+	dfaEffSetSlotMax
+	dfaEffSetReg
+	dfaEffAddReg
+	dfaEffSetRegMax
+	dfaEffAction
+	dfaEffPark
+	dfaEffEnterDFA
+	dfaEffRestartDFA
+	dfaEffEnterSub
+)
+
+// DFAEffect describes a single zero-allocation effect attached to a ParallelDFA edge or EOF state.
+type DFAEffect struct {
+	op   dfaEffectOp
+	id   uint16
+	val  int32
+	fn   ActionFunc
+}
+
+func EffectSetFlag(f FlagID) DFAEffect            { return DFAEffect{op: dfaEffSetFlag, id: uint16(f)} }
+func EffectClearFlag(f FlagID) DFAEffect          { return DFAEffect{op: dfaEffClearFlag, id: uint16(f)} }
+func EffectAddSlot(s SlotID, delta int32) DFAEffect {
+	return DFAEffect{op: dfaEffAddSlot, id: uint16(s), val: delta}
+}
+func EffectSetSlotMax(s SlotID, v int32) DFAEffect {
+	return DFAEffect{op: dfaEffSetSlotMax, id: uint16(s), val: v}
+}
+func EffectSetReg(r RegID, v int32) DFAEffect {
+	return DFAEffect{op: dfaEffSetReg, id: uint16(r), val: v}
+}
+func EffectAddReg(r RegID, delta int32) DFAEffect {
+	return DFAEffect{op: dfaEffAddReg, id: uint16(r), val: delta}
+}
+func EffectSetRegMax(r RegID, v int32) DFAEffect {
+	return DFAEffect{op: dfaEffSetRegMax, id: uint16(r), val: v}
+}
+func EffectAction(fn ActionFunc) DFAEffect {
+	return DFAEffect{op: dfaEffAction, fn: fn}
+}
+func EffectPark() DFAEffect                   { return DFAEffect{op: dfaEffPark} }
+func EffectEnterDFA(id DFAID) DFAEffect       { return DFAEffect{op: dfaEffEnterDFA, id: uint16(id)} }
+func EffectRestartDFA(id DFAID) DFAEffect     { return DFAEffect{op: dfaEffRestartDFA, id: uint16(id)} }
+func EffectEnterSub(id SubMachineID) DFAEffect { return DFAEffect{op: dfaEffEnterSub, id: uint16(id)} }
+
+type dfaTransKey struct {
+	from DFAState
+	b    byte
+}
+
+type dfaEOFEntry struct {
+	state   DFAState
+	effects []DFAEffect
+}
+
+type parallelDFASpec struct {
+	id         DFAID
+	name       string
+	autoStart  bool
+	numStates  uint16
+	transTarget map[dfaTransKey]DFAState
+	transEff    map[dfaTransKey][]DFAEffect
+	eofEntries  []dfaEOFEntry
+}
+
+// ParallelDFABuilder declaratively constructs a finite-state machine that runs in parallel
+// inside a merged single-pass walk.
+type ParallelDFABuilder struct {
+	spec *parallelDFASpec
+}
+
+// Start returns DFAStart (state 0).
+func (d *ParallelDFABuilder) Start() DFAState { return DFAStart }
+
+// NewState allocates and returns a new named state in this ParallelDFA.
+func (d *ParallelDFABuilder) NewState(_ string) DFAState {
+	st := DFAState(d.spec.numStates)
+	if st >= DeadDFAState {
+		panic("ragel: ParallelDFA state limit exceeded")
+	}
+	d.spec.numStates++
+	return st
+}
+
+func (d *ParallelDFABuilder) setTrans(from DFAState, b byte, to DFAState, effects []DFAEffect) {
+	if from == DeadDFAState {
+		return
+	}
+	k := dfaTransKey{from: from, b: b}
+	d.spec.transTarget[k] = to
+	if len(effects) > 0 {
+		d.spec.transEff[k] = append([]DFAEffect(nil), effects...)
+	} else {
+		delete(d.spec.transEff, k)
+	}
+}
+
+// OnByte adds a transition from `from` on byte `b` to `to` with optional effects.
+func (d *ParallelDFABuilder) OnByte(from DFAState, b byte, to DFAState, effects ...DFAEffect) {
+	d.setTrans(from, b, to, effects)
+}
+
+// OnCaseless adds transitions for `b` (and its ASCII opposite case if A-Z/a-z).
+func (d *ParallelDFABuilder) OnCaseless(from DFAState, b byte, to DFAState, effects ...DFAEffect) {
+	d.setTrans(from, b, to, effects)
+	if b >= 'A' && b <= 'Z' {
+		d.setTrans(from, b+('a'-'A'), to, effects)
+	} else if b >= 'a' && b <= 'z' {
+		d.setTrans(from, b-('a'-'A'), to, effects)
+	}
+}
+
+// OnRange adds transitions for every byte c in [lo..hi] inclusive.
+func (d *ParallelDFABuilder) OnRange(from DFAState, lo, hi byte, to DFAState, effects ...DFAEffect) {
+	for c := int(lo); c <= int(hi); c++ {
+		d.setTrans(from, byte(c), to, effects)
+	}
+}
+
+// OnSet adds transitions for every byte appearing in chars.
+func (d *ParallelDFABuilder) OnSet(from DFAState, chars string, to DFAState, effects ...DFAEffect) {
+	for i := 0; i < len(chars); i++ {
+		d.setTrans(from, chars[i], to, effects)
+	}
+}
+
+// OnMask adds transitions for every byte enabled in the 256-bit mask.
+func (d *ParallelDFABuilder) OnMask(from DFAState, mask [4]uint64, to DFAState, effects ...DFAEffect) {
+	for c := 0; c < 256; c++ {
+		if (mask[c>>6] & (uint64(1) << (c & 63))) != 0 {
+			d.setTrans(from, byte(c), to, effects)
+		}
+	}
+}
+
+// OnAny overwrites all 256 outgoing byte transitions from `from` to `to` with optional effects.
+func (d *ParallelDFABuilder) OnAny(from DFAState, to DFAState, effects ...DFAEffect) {
+	for c := 0; c < 256; c++ {
+		d.setTrans(from, byte(c), to, effects)
+	}
+}
+
+// OnDefault assigns all unmapped outgoing bytes on state `from` to `to` with optional effects.
+func (d *ParallelDFABuilder) OnDefault(from DFAState, to DFAState, effects ...DFAEffect) {
+	for c := 0; c < 256; c++ {
+		k := dfaTransKey{from: from, b: byte(c)}
+		if _, exists := d.spec.transTarget[k]; !exists {
+			d.setTrans(from, byte(c), to, effects)
+		}
+	}
+}
+
+// OnEOFState attaches arbitrary DFAEffects when this DFA ends in `st` at EOF (while entered/active).
+func (d *ParallelDFABuilder) OnEOFState(st DFAState, effects ...DFAEffect) {
+	if len(effects) == 0 {
+		return
+	}
+	d.spec.eofEntries = append(d.spec.eofEntries, dfaEOFEntry{
+		state:   st,
+		effects: append([]DFAEffect(nil), effects...),
+	})
+}
+
+// EOFSetFlag sets flag at EOF if this DFA ends in `st`.
+func (d *ParallelDFABuilder) EOFSetFlag(st DFAState, f FlagID) {
+	d.OnEOFState(st, EffectSetFlag(f))
+}
+
+// EOFAddSlot adds delta to slot s at EOF if this DFA ends in `st`.
+func (d *ParallelDFABuilder) EOFAddSlot(st DFAState, s SlotID, delta int32) {
+	d.OnEOFState(st, EffectAddSlot(s, delta))
+}
+
+// EOFAction invokes fn(ctx) at EOF if this DFA ends in `st`.
+func (d *ParallelDFABuilder) EOFAction(st DFAState, fn ActionFunc) {
+	if fn != nil {
+		d.OnEOFState(st, EffectAction(fn))
+	}
+}
+
+type machineRuleSpec struct {
+	expr Expr
+}
+
+type machineSpec struct {
+	id         MachineID
+	name       string
+	rules      []machineRuleSpec
+	prefixes   []prefixRuleSpec
+	lineStarts []linePrefixRuleSpec
+	suffixes   []trimSuffixRuleSpec
+	onAnyByte  ActionFunc
+	onEOF      ActionFunc
+}
+
+// MachineBuilder registers pattern triggers, flag/slot emitters, prefix/line/suffix trees,
+// parallel DFAs, and byte/EOF hooks scoped to a specific Ragel sub-machine.
+type MachineBuilder struct {
+	b *Builder
+	m *machineSpec
+}
+
+// Module registers mod into b and records its module name.
+func (b *Builder) Module(mod Module) *Builder {
+	if b == nil || mod == nil {
+		return b
+	}
+	b.modules = append(b.modules, mod.Name())
+	mod.Register(b)
+	return b
+}
+
+// Modules returns the ordered list of module names merged into this Builder.
+func (b *Builder) Modules() []string {
+	if b == nil {
+		return nil
+	}
+	return append([]string(nil), b.modules...)
+}
+
+// CompileMerged registers all mods into a Builder and compiles them into one merged *Program.
+func CompileMerged(mods ...Module) (*Program, error) {
+	b := NewBuilder()
+	for _, m := range mods {
+		b.Module(m)
+	}
+	return b.Compile()
+}
+
+// CompileMergedWithOptions registers all mods into a Builder and compiles them with opts into one merged *Program.
+func CompileMergedWithOptions(opts []minirehs.Option, mods ...Module) (*Program, error) {
+	b := NewBuilder()
+	for _, m := range mods {
+		b.Module(m)
+	}
+	return b.Compile(opts...)
+}
+
+// Flag allocates and returns a new named FlagID (up to MaxFlags).
+func (b *Builder) Flag(name string) FlagID {
+	id := FlagID(b.numFlags)
+	if int(id) >= MaxFlags {
+		panic("ragel: FlagID limit (MaxFlags) exceeded")
+	}
+	b.numFlags++
+	b.flagNames = append(b.flagNames, name)
+	return id
+}
+
+// Slot allocates and returns a new named SlotID (up to MaxSlots).
+func (b *Builder) Slot(name string) SlotID {
+	id := SlotID(b.numSlots)
+	if int(id) >= MaxSlots {
+		panic("ragel: SlotID limit (MaxSlots) exceeded")
+	}
+	b.numSlots++
+	b.slotNames = append(b.slotNames, name)
+	return id
+}
+
+// Reg allocates and returns a new named RegID per-track register (up to MaxRegs).
+func (b *Builder) Reg(name string) RegID {
+	id := RegID(b.numRegs)
+	if int(id) >= MaxRegs {
+		panic("ragel: RegID limit (MaxRegs) exceeded")
+	}
+	b.numRegs++
+	b.regNames = append(b.regNames, name)
+	return id
+}
+
+// RegisterTrackState registers a zero-allocation per-track stateful sub-machine allocated once per Scratch.
+func (b *Builder) RegisterTrackState(name string, autoStart bool, factory func() TrackState) SubMachineID {
+	if factory == nil {
+		panic("ragel: RegisterTrackState requires non-nil factory")
+	}
+	id := SubMachineID(len(b.trackStateSpecs))
+	if int(id) >= MaxSubMachines {
+		panic("ragel: SubMachineID limit (MaxSubMachines) exceeded")
+	}
+	b.trackStateSpecs = append(b.trackStateSpecs, trackStateSpec{
+		id:        id,
+		name:      name,
+		autoStart: autoStart,
+		factory:   factory,
+	})
+	return id
+}
+
+// DefineParallelDFA declaratively defines a finite-state machine stepped in parallel per track.
+// Pure autoStart ParallelDFAs with compatible effects are automatically product-merged at compile time.
+func (b *Builder) DefineParallelDFA(name string, autoStart bool, fn func(d *ParallelDFABuilder)) DFAID {
+	id := DFAID(len(b.parallelDFAs))
+	if int(id) >= MaxParallelDFAs {
+		panic("ragel: DFAID limit (MaxParallelDFAs) exceeded")
+	}
+	spec := parallelDFASpec{
+		id:          id,
+		name:        name,
+		autoStart:   autoStart,
+		numStates:   1, // state 0 is always DFAStart
+		transTarget: make(map[dfaTransKey]DFAState),
+		transEff:    make(map[dfaTransKey][]DFAEffect),
+	}
+	if fn != nil {
+		fn(&ParallelDFABuilder{spec: &spec})
+	}
+	b.parallelDFAs = append(b.parallelDFAs, spec)
+	return id
+}
+
+// Mark attaches a FlagID emission to e so matching e automatically sets flag (overall & unfenced).
+func (b *Builder) Mark(flag FlagID, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &flagWrapExpr{flag: flag, inner: e}
+}
+
+// Count attaches a SlotID counter increment (+delta) to e whenever e matches.
+func (b *Builder) Count(slot SlotID, delta int32, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &countWrapExpr{slot: slot, delta: delta, inner: e}
+}
+
+// Action attaches an inline Ragel ActionFunc callback to e.
+func (b *Builder) Action(fn ActionFunc, e Expr) Expr {
+	if e == nil || fn == nil {
+		return e
+	}
+	return &actionWrapExpr{fn: fn, inner: e}
+}
+
+// GuardLineStart constrains e to match only when MatchStart() == 0, or preceded by '\n'/'\r'/'\t',
+// or preceded by ' ' that itself follows ' ', '\n', or '\t' (matches isAtLineOrIndentStart).
+func (b *Builder) GuardLineStart(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardLineStart, inner: e}
+}
+
+// GuardNewlineStart constrains e to match only when MatchStart() == 0 or preceded by '\n'.
+func (b *Builder) GuardNewlineStart(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardNewlineStart, inner: e}
+}
+
+// GuardExactLineStart constrains e to match only when MatchStart() == 0 or preceded by '\n' or '\r'.
+func (b *Builder) GuardExactLineStart(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardExactLineStart, inner: e}
+}
+
+// GuardPrevNot constrains e to match only when MatchStart() == 0 or PrevByte() != forbid.
+func (b *Builder) GuardPrevNot(forbid byte, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardPrevNot, argByte: forbid, inner: e}
+}
+
+// GuardNextNot constrains e to match only when MatchEnd() == len(track) or NextByte() != forbid.
+func (b *Builder) GuardNextNot(forbid byte, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardNextNot, argByte: forbid, inner: e}
+}
+
+// GuardNotEntitySemicolon suppresses matches starting at ';' when preceded within 8 bytes
+// by an HTML character entity prefix such as "&#34;" or "&quot;".
+func (b *Builder) GuardNotEntitySemicolon(e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardNotEntitySemicolon, inner: e}
+}
+
+// GuardPrevInSet constrains e to match only when MatchStart() > 0 and PrevByte() is in mask.
+func (b *Builder) GuardPrevInSet(mask [4]uint64, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardPrevInSet, argMask: mask, inner: e}
+}
+
+// GuardNextInSet constrains e to match only when MatchEnd() < len(track) and NextByte() is in mask.
+func (b *Builder) GuardNextInSet(mask [4]uint64, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardNextInSet, argMask: mask, inner: e}
+}
+
+// GuardPrevBoundary constrains e to match only when MatchStart() == 0 or PrevByte() is in mask.
+func (b *Builder) GuardPrevBoundary(mask [4]uint64, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardPrevBoundary, argMask: mask, inner: e}
+}
+
+// GuardNextBoundary constrains e to match only when MatchEnd() == len(track) or NextByte() is in mask.
+func (b *Builder) GuardNextBoundary(mask [4]uint64, e Expr) Expr {
+	if e == nil {
+		return nil
+	}
+	return &guardWrapExpr{kind: guardNextBoundary, argMask: mask, inner: e}
+}
+
+func (b *Builder) ensureMachine(id MachineID) *machineSpec {
+	for len(b.machines) <= int(id) {
+		mid := MachineID(len(b.machines))
+		name := "main"
+		if mid != 0 {
+			name = "machine"
+		}
+		b.machines = append(b.machines, machineSpec{id: mid, name: name})
+	}
+	return &b.machines[id]
+}
+
+// DefineMachine registers a new named Ragel sub-machine and returns its MachineID.
+func (b *Builder) DefineMachine(name string) MachineID {
+	b.ensureMachine(MachineMain)
+	id := MachineID(len(b.machines))
+	b.machines = append(b.machines, machineSpec{id: id, name: name})
+	return id
+}
+
+// InMachine configures standalone rules, flags, slots, and byte/EOF hooks inside sub-machine m.
+func (b *Builder) InMachine(m MachineID, fn func(mb *MachineBuilder)) {
+	if fn == nil {
+		return
+	}
+	ms := b.ensureMachine(m)
+	mb := &MachineBuilder{b: b, m: ms}
+	fn(mb)
+}
+
+// RuleFlag registers a standalone rule inside MachineMain that sets flag whenever e matches.
+func (b *Builder) RuleFlag(flag FlagID, e Expr) {
+	if e == nil {
+		return
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Mark(flag, e)})
+}
+
+// RuleCount registers a standalone rule inside MachineMain that adds delta to slot whenever e matches.
+func (b *Builder) RuleCount(slot SlotID, delta int32, e Expr) {
+	if e == nil {
+		return
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Count(slot, delta, e)})
+}
+
+// OnMatch registers a standalone rule inside MachineMain that invokes fn whenever e matches.
+func (b *Builder) OnMatch(e Expr, fn ActionFunc) {
+	if e == nil || fn == nil {
+		return
+	}
+	ms := b.ensureMachine(MachineMain)
+	ms.rules = append(ms.rules, machineRuleSpec{expr: b.Action(fn, e)})
+}
+
+// PrefixFlag registers declarative prefix-tree literals in MachineMain anchored at PrefixSOI or PrefixTrimSOI.
+func (b *Builder) PrefixFlag(mode PrefixMode, caseless bool, flag FlagID, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).PrefixFlag(mode, caseless, flag, lits...)
+}
+
+// ExactTrimFlag registers declarative literals in MachineMain that match the entire whitespace-trimmed track.
+func (b *Builder) ExactTrimFlag(caseless bool, flag FlagID, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).ExactTrimFlag(caseless, flag, lits...)
+}
+
+// OnPrefix registers declarative prefix-tree literals in MachineMain invoking fn on match.
+func (b *Builder) OnPrefix(mode PrefixMode, caseless bool, fn ActionFunc, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnPrefix(mode, caseless, fn, lits...)
+}
+
+// LinePrefixFlag registers declarative line-start prefix-tree literals in MachineMain.
+func (b *Builder) LinePrefixFlag(allowLeadingWS bool, caseless bool, flag FlagID, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).LinePrefixFlag(allowLeadingWS, caseless, flag, lits...)
+}
+
+// OnLinePrefix registers declarative line-start prefix-tree literals in MachineMain invoking fn on match.
+func (b *Builder) OnLinePrefix(allowLeadingWS bool, caseless bool, fn ActionFunc, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).OnLinePrefix(allowLeadingWS, caseless, fn, lits...)
+}
+
+// TrimSuffixFlag registers declarative suffix literals in MachineMain equivalent to HasSuffix(TrimSpace(b), lit).
+func (b *Builder) TrimSuffixFlag(caseless bool, flag FlagID, lits ...string) {
+	b.ensureMachine(MachineMain)
+	(&MachineBuilder{b: b, m: &b.machines[MachineMain]}).TrimSuffixFlag(caseless, flag, lits...)
+}
+
+// DefineParallelDFA forwards ParallelDFA registration from a MachineBuilder to its parent Builder.
+func (mb *MachineBuilder) DefineParallelDFA(name string, autoStart bool, fn func(d *ParallelDFABuilder)) DFAID {
+	return mb.b.DefineParallelDFA(name, autoStart, fn)
+}
+
+// RuleFlag registers a standalone flag-marking rule scoped to this MachineBuilder.
+func (mb *MachineBuilder) RuleFlag(flag FlagID, e Expr) {
+	if e == nil {
+		return
+	}
+	mb.m.rules = append(mb.m.rules, machineRuleSpec{expr: mb.b.Mark(flag, e)})
+}
+
+// RuleCount registers a standalone counter-incrementing rule scoped to this MachineBuilder.
+func (mb *MachineBuilder) RuleCount(slot SlotID, delta int32, e Expr) {
+	if e == nil {
+		return
+	}
+	mb.m.rules = append(mb.m.rules, machineRuleSpec{expr: mb.b.Count(slot, delta, e)})
+}
+
+// OnMatch registers a callback rule scoped to this MachineBuilder.
+func (mb *MachineBuilder) OnMatch(e Expr, fn ActionFunc) {
+	if e == nil || fn == nil {
+		return
+	}
+	mb.m.rules = append(mb.m.rules, machineRuleSpec{expr: mb.b.Action(fn, e)})
+}
+
+// PrefixFlag compiles lits into the SOI or TrimSOI prefix-tree DFA for this sub-machine and sets flag on match.
+func (mb *MachineBuilder) PrefixFlag(mode PrefixMode, caseless bool, flag FlagID, lits ...string) {
+	if len(lits) == 0 {
+		return
+	}
+	mb.m.prefixes = append(mb.m.prefixes, prefixRuleSpec{
+		mode:     mode,
+		caseless: caseless,
+		hasFlag:  true,
+		flag:     flag,
+		lits:     append([]string(nil), lits...),
+	})
+}
+
+// ExactTrimFlag compiles lits into the TrimSOI prefix-tree DFA and commits flag at EOF only if nothing
+// other than ASCII whitespace follows the match.
+func (mb *MachineBuilder) ExactTrimFlag(caseless bool, flag FlagID, lits ...string) {
+	if len(lits) == 0 {
+		return
+	}
+	mb.m.prefixes = append(mb.m.prefixes, prefixRuleSpec{
+		mode:      PrefixTrimSOI,
+		caseless:  caseless,
+		exactTrim: true,
+		hasFlag:   true,
+		flag:      flag,
+		lits:      append([]string(nil), lits...),
+	})
+}
+
+// OnPrefix compiles lits into the SOI or TrimSOI prefix-tree DFA and invokes fn(ctx) on match.
+func (mb *MachineBuilder) OnPrefix(mode PrefixMode, caseless bool, fn ActionFunc, lits ...string) {
+	if len(lits) == 0 || fn == nil {
+		return
+	}
+	mb.m.prefixes = append(mb.m.prefixes, prefixRuleSpec{
+		mode:     mode,
+		caseless: caseless,
+		fn:       fn,
+		lits:     append([]string(nil), lits...),
+	})
+}
+
+// LinePrefixFlag compiles lits into the line-start prefix-tree DFA for this sub-machine and sets flag on match.
+func (mb *MachineBuilder) LinePrefixFlag(allowLeadingWS bool, caseless bool, flag FlagID, lits ...string) {
+	if len(lits) == 0 {
+		return
+	}
+	mb.m.lineStarts = append(mb.m.lineStarts, linePrefixRuleSpec{
+		allowLeadingWS: allowLeadingWS,
+		caseless:       caseless,
+		hasFlag:        true,
+		flag:           flag,
+		lits:           append([]string(nil), lits...),
+	})
+}
+
+// OnLinePrefix compiles lits into the line-start prefix-tree DFA and invokes fn(ctx) on match.
+func (mb *MachineBuilder) OnLinePrefix(allowLeadingWS bool, caseless bool, fn ActionFunc, lits ...string) {
+	if len(lits) == 0 || fn == nil {
+		return
+	}
+	mb.m.lineStarts = append(mb.m.lineStarts, linePrefixRuleSpec{
+		allowLeadingWS: allowLeadingWS,
+		caseless:       caseless,
+		fn:             fn,
+		lits:           append([]string(nil), lits...),
+	})
+}
+
+// TrimSuffixFlag compiles lits into this sub-machine's Aho-Corasick DFA as trailing-whitespace-tolerant
+// suffix recognizers, committing flag at EOF when no non-whitespace bytes follow the match.
+func (mb *MachineBuilder) TrimSuffixFlag(caseless bool, flag FlagID, lits ...string) {
+	if len(lits) == 0 {
+		return
+	}
+	mb.m.suffixes = append(mb.m.suffixes, trimSuffixRuleSpec{
+		caseless: caseless,
+		flag:     flag,
+		lits:     append([]string(nil), lits...),
+	})
+}
+
+// OnAnyByte registers a per-byte callback invoked on every byte processed while this sub-machine is active.
+func (mb *MachineBuilder) OnAnyByte(fn ActionFunc) {
+	mb.m.onAnyByte = fn
+}
+
+// OnEOF registers a callback invoked at end-of-stream if this sub-machine is active.
+func (mb *MachineBuilder) OnEOF(fn ActionFunc) {
+	mb.m.onEOF = fn
+}
+
+// StreamOptions configures optional inline decoding, morphology statistics, window entropy,
+// and N-gram sketch collection during a single-pass Program.ScanStream execution.
+type StreamOptions struct {
+	EnableInlineDecode  bool
+	MaxDecodeBytes      int
+	EnableBase64Peek    bool
+	CollectMorphology   bool
+	RoleLUT             *[256]uint8
+	EnableWindowEntropy bool
+	EnableSketch12      bool
+}
+
+// StreamStats holds zero-allocation morphology, lexical balance, UTF-8 validity,
+// sliding-window entropy, inline decoding telemetry, and 12d N-gram sketches collected
+// during Program.ScanStream.
+type StreamStats struct {
+	BytesTotal int
+	Freq       [256]uint16
+	HeadRoles  [6]int
+	TailRoles  [6]int
+	Trans      [36]int
+
+	Digits        int
+	Alphas        int
+	Uppers        int
+	Lowers        int
+	HexChars      int
+	B64Chars      int
+	Spaces        int
+	WeirdSpaces   int
+	Ctrls         int
+	HighBytes     int
+	Symbols       int
+	DistinctSyms  int
+	Slashes       int
+	Backslashes   int
+	QuotesSingle  int
+	QuotesDouble  int
+	QuotesTick    int
+	Vowels        int
+	CaseFlips     int
+	AlphaAdj      int
+	RepeatAdj     int
+	PeriodicAdj   int
+	TokenSwitches int
+
+	RawMaxBracketNest int
+	RawBracketImb     int
+
+	HasFences        bool
+	LexUnclosedQuote bool
+	LexBracketImb    int
+
+	ValidUTF8 bool
+
+	HasWinEntropy bool
+	MinWinEntropy float64
+	MaxWinEntropy float64
+
+	HasDecoded         bool
+	NormLen            int
+	URLEncBytes        int
+	HTMLEntCount       int
+	HexUniEsc          int
+	EvasionUnicodeHits int
+	CommentHits        int
+	NullBytes          int
+	NestedLayers       int
+	B64Len             int
+
+	RawTrim  TrackTrimStats
+	NormTrim TrackTrimStats
+
+	NormDigits    int
+	NormAlphas    int
+	NormVowels    int
+	NormBlanks    int
+	NormSpaces    int
+	NormNewlines  int
+	NormSlashes   int
+	NormHighBytes int
+	NormSymbols   int
+	NormValidUTF8 bool
+
+	RawSketch12  [12]float32
+	NormSketch12 [12]float32
+	B64Sketch12  [12]float32
+
+	RawByteMask  [4]uint64
+	NormByteMask [4]uint64
+}
+
+// TrackTrimStats records whitespace-trimmed slice boundaries and interior counts in a single forward pass.
+type TrackTrimStats struct {
+	FirstNonWS   int
+	LastNonWS    int
+	TrimLen      int
+	LeadWS       int
+	TrailWS      int
+	FirstByte    byte
+	LastByte     byte
+	TrimSpaces   int
+	TrimNewlines int
+}
+
+// BuildByteSetMask precomputes a 256-bit byte membership mask for O(1) StreamStats or slice byte-set tests.
+func BuildByteSetMask(chars string) [4]uint64 {
+	var m [4]uint64
+	for i := 0; i < len(chars); i++ {
+		c := chars[i]
+		m[c>>6] |= uint64(1) << (c & 63)
+	}
+	return m
+}
+
+// HasAnyByteInSlice checks in one forward pass whether b contains any byte enabled in mask.
+func HasAnyByteInSlice(b []byte, mask *[4]uint64) bool {
+	if mask == nil {
+		return false
+	}
+	m0, m1, m2, m3 := mask[0], mask[1], mask[2], mask[3]
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		switch c >> 6 {
+		case 0:
+			if (m0 & (uint64(1) << (c & 63))) != 0 {
+				return true
+			}
+		case 1:
+			if (m1 & (uint64(1) << (c & 63))) != 0 {
+				return true
+			}
+		case 2:
+			if (m2 & (uint64(1) << (c & 63))) != 0 {
+				return true
+			}
+		case 3:
+			if (m3 & (uint64(1) << (c & 63))) != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasAnyRawByte tests in O(1) (4 word bitwise ANDs) whether any byte in mask occurred in raw input.
+func (st *StreamStats) HasAnyRawByte(mask *[4]uint64) bool {
+	if st == nil || mask == nil {
+		return false
+	}
+	return (st.RawByteMask[0]&mask[0]) != 0 ||
+		(st.RawByteMask[1]&mask[1]) != 0 ||
+		(st.RawByteMask[2]&mask[2]) != 0 ||
+		(st.RawByteMask[3]&mask[3]) != 0
+}
+
+// HasAnyActiveByte tests in O(1) against NormByteMask when useNorm && st.HasDecoded, else RawByteMask.
+func (st *StreamStats) HasAnyActiveByte(useNorm bool, mask *[4]uint64) bool {
+	if st == nil || mask == nil {
+		return false
+	}
+	if useNorm && st.HasDecoded {
+		return (st.NormByteMask[0]&mask[0]) != 0 ||
+			(st.NormByteMask[1]&mask[1]) != 0 ||
+			(st.NormByteMask[2]&mask[2]) != 0 ||
+			(st.NormByteMask[3]&mask[3]) != 0
+	}
+	return (st.RawByteMask[0]&mask[0]) != 0 ||
+		(st.RawByteMask[1]&mask[1]) != 0 ||
+		(st.RawByteMask[2]&mask[2]) != 0 ||
+		(st.RawByteMask[3]&mask[3]) != 0
+}
+
+// ActionCtx provides zero-allocation bounded lookaround, flag/slot mutation,
+// match vetoing, and Ragel control-flow transitions (FGoto/FCall/FRet/FHold)
+// inside ActionFunc callbacks.
+type ActionCtx struct {
+	sc        *Scratch
+	tr        *trackRuntime
+	trackKind TrackKind
+	raw       []byte
+	trackBuf  []byte
+	curByte   byte
+	mFrom     int
+	mTo       int
+	rawFrom   int
+	rawTo     int
+	vetoed    bool
+	jmpOp     uint8 // 0=none, 1=goto, 2=call, 3=ret
+	jmpTarget MachineID
+	hold      bool
+}
+
+const (
+	jmpNone uint8 = 0
+	jmpGoto uint8 = 1
+	jmpCall uint8 = 2
+	jmpRet  uint8 = 3
+)
+
+func (c *ActionCtx) Track() TrackKind     { return c.trackKind }
+func (c *ActionCtx) CurrentByte() byte    { return c.curByte }
+func (c *ActionCtx) MatchStart() int      { return c.mFrom }
+func (c *ActionCtx) MatchEnd() int        { return c.mTo }
+func (c *ActionCtx) RawStart() int        { return c.rawFrom }
+func (c *ActionCtx) RawEnd() int          { return c.rawTo }
+func (c *ActionCtx) RawInput() []byte     { return c.raw }
+func (c *ActionCtx) TrackBytes() []byte   { return c.trackBuf }
+func (c *ActionCtx) Scratch() *Scratch    { return c.sc }
+func (c *ActionCtx) Stats() *StreamStats  { return &c.sc.Stats }
+func (c *ActionCtx) MatchedBytes() []byte {
+	if c.mFrom < 0 || c.mTo > len(c.trackBuf) || c.mFrom > c.mTo {
+		return nil
+	}
+	return c.trackBuf[c.mFrom:c.mTo]
+}
+func (c *ActionCtx) PrevByte() byte {
+	if c.mFrom <= 0 || c.mFrom > len(c.trackBuf) {
+		return 0
+	}
+	return c.trackBuf[c.mFrom-1]
+}
+func (c *ActionCtx) NextByte() byte {
+	if c.mTo < 0 || c.mTo >= len(c.trackBuf) {
+		return 0
+	}
+	return c.trackBuf[c.mTo]
+}
+func (c *ActionCtx) Lookbehind(maxBytes int) []byte {
+	if maxBytes <= 0 || c.mFrom <= 0 {
+		return nil
+	}
+	lo := c.mFrom - maxBytes
+	if lo < 0 {
+		lo = 0
+	}
+	hi := c.mFrom
+	if hi > len(c.trackBuf) {
+		hi = len(c.trackBuf)
+	}
+	if lo >= hi {
+		return nil
+	}
+	return c.trackBuf[lo:hi]
+}
+func (c *ActionCtx) Lookahead(maxBytes int) []byte {
+	if maxBytes <= 0 || c.mTo < 0 || c.mTo >= len(c.trackBuf) {
+		return nil
+	}
+	hi := c.mTo + maxBytes
+	if hi > len(c.trackBuf) {
+		hi = len(c.trackBuf)
+	}
+	if c.mTo >= hi {
+		return nil
+	}
+	return c.trackBuf[c.mTo:hi]
+}
+func (c *ActionCtx) AtLineStart() bool {
+	if c.mFrom <= 0 {
+		return true
+	}
+	prev := c.trackBuf[c.mFrom-1]
+	if prev == '\n' || prev == '\r' || prev == '\t' {
+		return true
+	}
+	if prev == ' ' && c.mFrom >= 2 {
+		p2 := c.trackBuf[c.mFrom-2]
+		return p2 == ' ' || p2 == '\n' || p2 == '\t'
+	}
+	return false
+}
+func (c *ActionCtx) Context() ContextFlag       { return c.tr.ctx }
+func (c *ActionCtx) SetContext(ctx ContextFlag) { c.tr.ctx = ctx }
+func (c *ActionCtx) InCodeFence() bool          { return (c.tr.ctx & CtxCodeFenceMask) != 0 }
+func (c *ActionCtx) QuoteState() byte           { return c.sc.curQuoteByte }
+func (c *ActionCtx) BracketDepth() int          { return c.sc.curBracketDepth }
+func (c *ActionCtx) Machine() MachineID         { return c.tr.curMachine }
+func (c *ActionCtx) CallDepth() int             { return c.tr.callTop }
+
+func (c *ActionCtx) SetFlag(f FlagID) {
+	if int(f) < MaxFlags {
+		w := f >> 6
+		bit := uint64(1) << (f & 63)
+		c.tr.flags[w] |= bit
+		if (c.tr.ctx & CtxCodeFenceMask) == 0 {
+			c.tr.unfFlags[w] |= bit
+		}
+	}
+}
+func (c *ActionCtx) ClearFlag(f FlagID) {
+	if int(f) < MaxFlags {
+		w := f >> 6
+		bit := uint64(1) << (f & 63)
+		c.tr.flags[w] &^= bit
+		c.tr.unfFlags[w] &^= bit
+	}
+}
+func (c *ActionCtx) HasFlag(f FlagID) bool {
+	if int(f) >= MaxFlags {
+		return false
+	}
+	return (c.tr.flags[f>>6] & (uint64(1) << (f & 63))) != 0
+}
+func (c *ActionCtx) Flag(f FlagID) bool { return c.HasFlag(f) }
+
+func (c *ActionCtx) AddSlot(s SlotID, delta int32) {
+	if int(s) < MaxSlots {
+		c.tr.slots[s] += delta
+	}
+}
+func (c *ActionCtx) SetSlot(s SlotID, val int32) {
+	if int(s) < MaxSlots {
+		c.tr.slots[s] = val
+	}
+}
+func (c *ActionCtx) SetSlotMax(s SlotID, val int32) {
+	if int(s) < MaxSlots && val > c.tr.slots[s] {
+		c.tr.slots[s] = val
+	}
+}
+func (c *ActionCtx) Slot(s SlotID) int32 {
+	if int(s) >= MaxSlots {
+		return 0
+	}
+	return c.tr.slots[s]
+}
+
+func (c *ActionCtx) Reg(r RegID) int32 {
+	if int(r) >= MaxRegs {
+		return 0
+	}
+	return c.tr.regs[r]
+}
+func (c *ActionCtx) SetReg(r RegID, val int32) {
+	if int(r) < MaxRegs {
+		c.tr.regs[r] = val
+	}
+}
+func (c *ActionCtx) AddReg(r RegID, delta int32) {
+	if int(r) < MaxRegs {
+		c.tr.regs[r] += delta
+	}
+}
+func (c *ActionCtx) SetRegMax(r RegID, val int32) {
+	if int(r) < MaxRegs && val > c.tr.regs[r] {
+		c.tr.regs[r] = val
+	}
+}
+
+// EnterDFA activates dormant ParallelDFA id at DFAStart (no-op if already active).
+func (c *ActionCtx) EnterDFA(id DFAID) {
+	if int(id) >= MaxParallelDFAs {
+		return
+	}
+	bit := uint64(1) << id
+	if (c.tr.activeDFAMask & bit) == 0 {
+		c.tr.activeDFAMask |= bit
+		c.tr.dfaEnteredMask |= bit
+		c.tr.dfaStates[id] = DFAStart
+	}
+}
+
+// RestartDFA forces ParallelDFA id active at DFAStart even if already running.
+func (c *ActionCtx) RestartDFA(id DFAID) {
+	if int(id) >= MaxParallelDFAs {
+		return
+	}
+	bit := uint64(1) << id
+	c.tr.activeDFAMask |= bit
+	c.tr.dfaEnteredMask |= bit
+	c.tr.dfaStates[id] = DFAStart
+}
+
+// ParkDFA suspends ParallelDFA id so it consumes zero transitions until re-entered.
+func (c *ActionCtx) ParkDFA(id DFAID) {
+	if int(id) >= MaxParallelDFAs {
+		return
+	}
+	c.tr.activeDFAMask &^= uint64(1) << id
+}
+
+// DFAState returns the current state of ParallelDFA id on this track.
+func (c *ActionCtx) DFAState(id DFAID) DFAState {
+	if int(id) >= MaxParallelDFAs {
+		return DeadDFAState
+	}
+	return c.tr.dfaStateOf(id)
+}
+
+// TrackState returns the persistent per-track TrackState instance for SubMachineID id.
+func (c *ActionCtx) TrackState(id SubMachineID) TrackState {
+	if int(id) >= len(c.tr.subs) {
+		return nil
+	}
+	return c.tr.subs[id]
+}
+
+// EnterSubMachine resets and wakes dormant TrackState sub-machine id (no-op if already active).
+func (c *ActionCtx) EnterSubMachine(id SubMachineID) {
+	if int(id) >= len(c.tr.subs) {
+		return
+	}
+	bit := uint64(1) << id
+	if (c.tr.activeSubMask & bit) == 0 {
+		if c.tr.subs[id] != nil {
+			c.tr.subs[id].Reset()
+		}
+		c.tr.activeSubMask |= bit
+		c.tr.subEnteredMask |= bit
+	}
+}
+
+// ParkSubMachine suspends TrackState sub-machine id on this track.
+func (c *ActionCtx) ParkSubMachine(id SubMachineID) {
+	if int(id) >= MaxSubMachines {
+		return
+	}
+	c.tr.activeSubMask &^= uint64(1) << id
+}
+
+// Veto suppresses all downstream Mark/Count/Cat/Chain effects of the current match.
+func (c *ActionCtx) Veto() { c.vetoed = true }
+
+// FGoto immediately switches the active sub-machine to target.
+func (c *ActionCtx) FGoto(target MachineID) {
+	c.jmpOp = jmpGoto
+	c.jmpTarget = target
+}
+
+// FCall pushes the current sub-machine and state onto the call stack and enters target.
+func (c *ActionCtx) FCall(target MachineID) {
+	c.jmpOp = jmpCall
+	c.jmpTarget = target
+}
+
+// FRet pops the caller sub-machine and state from the call stack.
+func (c *ActionCtx) FRet() {
+	c.jmpOp = jmpRet
+}
+
+// FHold re-consumes the current byte on the active/new sub-machine.
+func (c *ActionCtx) FHold() {
+	c.hold = true
+}
+
+// Scratch accessors for streaming features and per-track results.
+
+func (sc *Scratch) NormBytes() []byte {
+	if !sc.Stats.HasDecoded || sc.Stats.NormLen <= 0 {
+		return nil
+	}
+	return sc.normBuf[:sc.Stats.NormLen]
+}
+
+func (sc *Scratch) NormRawRange(from, to int) (rawFrom, rawTo int) {
+	if !sc.Stats.HasDecoded || sc.Stats.NormLen <= 0 {
+		return 0, 0
+	}
+	if from < 0 {
+		from = 0
+	}
+	if from >= sc.Stats.NormLen {
+		return sc.Stats.BytesTotal, sc.Stats.BytesTotal
+	}
+	if to <= from {
+		to = from + 1
+	}
+	if to > sc.Stats.NormLen {
+		to = sc.Stats.NormLen
+	}
+	rf := int(sc.normRawFrom[from])
+	rt := int(sc.normRawTo[to-1])
+	if rt < rf {
+		rt = rf
+	}
+	return rf, rt
+}
+
+func (sc *Scratch) B64Bytes() []byte {
+	if sc.Stats.B64Len <= 0 {
+		return nil
+	}
+	return sc.b64Buf[:sc.Stats.B64Len]
+}
+
+func (sc *Scratch) trackPtr(tr TrackKind) *trackRuntime {
+	switch tr {
+	case TrackDecoded:
+		if !sc.Stats.HasDecoded {
+			return nil
+		}
+		return &sc.decTrack
+	case TrackBase64:
+		if sc.Stats.B64Len <= 0 {
+			return nil
+		}
+		return &sc.b64Track
+	default:
+		return &sc.rawTrack
+	}
+}
+
+func (sc *Scratch) HasFlag(f FlagID) bool {
+	if int(f) >= MaxFlags {
+		return false
+	}
+	w := f >> 6
+	bit := uint64(1) << (f & 63)
+	if (sc.rawTrack.flags[w] & bit) != 0 {
+		return true
+	}
+	if sc.Stats.HasDecoded && (sc.decTrack.flags[w]&bit) != 0 {
+		return true
+	}
+	if sc.Stats.B64Len > 0 && (sc.b64Track.flags[w]&bit) != 0 {
+		return true
+	}
+	return false
+}
+
+func (sc *Scratch) HasUnfencedFlag(f FlagID) bool {
+	if int(f) >= MaxFlags {
+		return false
+	}
+	w := f >> 6
+	bit := uint64(1) << (f & 63)
+	if (sc.rawTrack.unfFlags[w] & bit) != 0 {
+		return true
+	}
+	if sc.Stats.HasDecoded && (sc.decTrack.unfFlags[w]&bit) != 0 {
+		return true
+	}
+	if sc.Stats.B64Len > 0 && (sc.b64Track.unfFlags[w]&bit) != 0 {
+		return true
+	}
+	return false
+}
+
+func (sc *Scratch) TrackHasFlag(tr TrackKind, f FlagID) bool {
+	if int(f) >= MaxFlags {
+		return false
+	}
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return false
+	}
+	return (t.flags[f>>6] & (uint64(1) << (f & 63))) != 0
+}
+
+func (sc *Scratch) TrackHasUnfencedFlag(tr TrackKind, f FlagID) bool {
+	if int(f) >= MaxFlags {
+		return false
+	}
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return false
+	}
+	return (t.unfFlags[f>>6] & (uint64(1) << (f & 63))) != 0
+}
+
+func (sc *Scratch) Slot(s SlotID) int32 {
+	if int(s) >= MaxSlots {
+		return 0
+	}
+	v := sc.rawTrack.slots[s]
+	if sc.Stats.HasDecoded && sc.decTrack.slots[s] > v {
+		v = sc.decTrack.slots[s]
+	}
+	if sc.Stats.B64Len > 0 && sc.b64Track.slots[s] > v {
+		v = sc.b64Track.slots[s]
+	}
+	return v
+}
+
+func (sc *Scratch) TrackSlot(tr TrackKind, s SlotID) int32 {
+	if int(s) >= MaxSlots {
+		return 0
+	}
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return 0
+	}
+	return t.slots[s]
+}
+
+func (sc *Scratch) Reg(r RegID) int32 {
+	if int(r) >= MaxRegs {
+		return 0
+	}
+	v := sc.rawTrack.regs[r]
+	if sc.Stats.HasDecoded && sc.decTrack.regs[r] > v {
+		v = sc.decTrack.regs[r]
+	}
+	if sc.Stats.B64Len > 0 && sc.b64Track.regs[r] > v {
+		v = sc.b64Track.regs[r]
+	}
+	return v
+}
+
+func (sc *Scratch) TrackReg(tr TrackKind, r RegID) int32 {
+	if int(r) >= MaxRegs {
+		return 0
+	}
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return 0
+	}
+	return t.regs[r]
+}
+
+func (sc *Scratch) TrackDFAState(tr TrackKind, id DFAID) DFAState {
+	if int(id) >= MaxParallelDFAs {
+		return DeadDFAState
+	}
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return DeadDFAState
+	}
+	return t.dfaStateOf(id)
+}
+
+func (sc *Scratch) TrackSubState(tr TrackKind, id SubMachineID) TrackState {
+	t := sc.trackPtr(tr)
+	if t == nil || int(id) >= len(t.subs) {
+		return nil
+	}
+	return t.subs[id]
+}
+
+func (sc *Scratch) TrackChainHits(tr TrackKind, cid ChainID) uint16 {
+	t := sc.trackPtr(tr)
+	if t == nil || int(cid) >= len(t.chainHits) {
+		return 0
+	}
+	return t.chainHits[cid]
+}
+
+func (sc *Scratch) TrackUnfencedHits(tr TrackKind, cid ChainID) uint16 {
+	t := sc.trackPtr(tr)
+	if t == nil || int(cid) >= len(t.unfencedHits) {
+		return 0
+	}
+	return t.unfencedHits[cid]
+}
+
+func (sc *Scratch) TrackFencedHits(tr TrackKind, cid ChainID) uint16 {
+	t := sc.trackPtr(tr)
+	if t == nil || int(cid) >= len(t.fencedHits) {
+		return 0
+	}
+	return t.fencedHits[cid]
+}
+
+func (sc *Scratch) TrackChainDepth(tr TrackKind, cid ChainID) float32 {
+	t := sc.trackPtr(tr)
+	if t == nil || int(cid) >= len(t.chainDepth) {
+		return 0
+	}
+	return t.chainDepth[cid]
+}
+
+func (sc *Scratch) TrackUnfencedDepth(tr TrackKind, cid ChainID) float32 {
+	t := sc.trackPtr(tr)
+	if t == nil || int(cid) >= len(t.unfencedDepth) {
+		return 0
+	}
+	return t.unfencedDepth[cid]
+}
+
+func (sc *Scratch) TrackUnfencedSpan(tr TrackKind, cid ChainID) (from, to int32) {
+	t := sc.trackPtr(tr)
+	if t == nil || int(cid) >= len(t.unfencedSpanFrom) {
+		return -1, -1
+	}
+	return t.unfencedSpanFrom[cid], t.unfencedSpanTo[cid]
+}
+
+func (sc *Scratch) TrackCatHits(tr TrackKind) *[MaxCategories]uint16 {
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return nil
+	}
+	return &t.catHits
+}
+
+func (sc *Scratch) TrackBigram(tr TrackKind) *[MaxCategories][MaxCategories]uint16 {
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return nil
+	}
+	return &t.bigram
+}
+
+func (sc *Scratch) TrackTotalFenceToggles(tr TrackKind) uint16 {
+	t := sc.trackPtr(tr)
+	if t == nil {
+		return 0
+	}
+	return t.totalFenceToggles
+}
+
+// utf8CheckRuneLen keeps unused-import quiet if needed; incremental UTF-8 uses Bjoern Hoehrmann's DFA in stream_decode.go.
+var _ = utf8.RuneError

@@ -1,0 +1,2043 @@
+package ragel
+
+import (
+	"bytes"
+	"encoding/base64"
+	"math"
+)
+
+const (
+	decLookaheadLag   = 384
+	decodeStageBufCap = 2048
+)
+
+// ==================== Incremental UTF-8 DFA (Bjoern Hoehrmann) ====================
+
+// Maps byte -> character class; exact equivalence to utf8.Valid.
+var utf8DFAClass = [256]uint8{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+	1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9,
+	7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+	8, 8, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+	10, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 3, 3, 11, 6, 6, 6, 5, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+}
+
+var utf8DFATrans = [108]uint8{
+	0, 12, 24, 36, 60, 96, 84, 12, 12, 12, 48, 72,
+	12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+	12, 0, 12, 12, 12, 12, 12, 0, 12, 0, 12, 12,
+	12, 24, 12, 12, 12, 12, 12, 24, 12, 24, 12, 12,
+	12, 12, 12, 12, 12, 12, 12, 24, 12, 12, 12, 12,
+	12, 24, 12, 12, 12, 12, 12, 12, 12, 24, 12, 12,
+	12, 12, 12, 12, 12, 12, 12, 36, 12, 36, 12, 12,
+	12, 36, 12, 12, 12, 12, 12, 36, 12, 36, 12, 12,
+	12, 36, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12,
+}
+
+func stepUTF8State(state uint8, b byte) uint8 {
+	if b < 0x80 && state == 0 {
+		return 0
+	}
+	if state == 12 {
+		return 12
+	}
+	cls := utf8DFAClass[b]
+	return utf8DFATrans[state+cls]
+}
+
+// ==================== Online 12-d N-gram Sketch Accumulator ====================
+
+type sketchAccum struct {
+	cnt int
+	b0  byte
+	b1  byte
+	g3  uint64
+	acc [12]float32
+}
+
+func (sa *sketchAccum) reset() {
+	sa.cnt = 0
+	sa.b0 = 0
+	sa.b1 = 0
+	sa.g3 = 0
+	sa.acc = [12]float32{}
+}
+
+func (sa *sketchAccum) push(rawByte byte) {
+	lb := asciiLowerLUT[rawByte]
+	switch sa.cnt {
+	case 0:
+		sa.b0 = lb
+		sa.cnt = 1
+	case 1:
+		sa.b1 = lb
+		sa.cnt = 2
+	case 2:
+		sa.g3 = (uint64(sa.b0) << 16) | (uint64(sa.b1) << 8) | uint64(lb)
+		sa.cnt = 3
+	default:
+		g3 := sa.g3
+		h := (g3 ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
+		h ^= h >> 27
+		h *= 0x94d049bb133111eb
+		h ^= h >> 31
+		bucket := int(h % 12)
+		if (h>>5)&1 == 0 {
+			sa.acc[bucket] += 1.0
+		} else {
+			sa.acc[bucket] -= 1.0
+		}
+		g4 := (g3 << 8) | uint64(lb)
+		h4 := (g4 ^ 0x9e3779b97f4a7c15) * 0x94d049bb133111eb
+		h4 ^= h4 >> 29
+		b4 := int(h4 % 12)
+		if (h4>>6)&1 == 0 {
+			sa.acc[b4] += 0.75
+		} else {
+			sa.acc[b4] -= 0.75
+		}
+		sa.g3 = g4 & 0xffffff
+		sa.cnt++
+	}
+}
+
+func (sa *sketchAccum) finish(dst *[12]float32) {
+	if sa.cnt == 0 {
+		*dst = [12]float32{}
+		return
+	}
+	if sa.cnt < 3 {
+		*dst = [12]float32{}
+		h := uint64(0x9e3779b97f4a7c15)
+		h = (h ^ uint64(sa.b0)) * 0xbf58476d1ce4e5b9
+		if sa.cnt == 2 {
+			h = (h ^ uint64(sa.b1)) * 0xbf58476d1ce4e5b9
+		}
+		b := int(h % 12)
+		if (h>>4)&1 == 0 {
+			dst[b] = 1.0
+		} else {
+			dst[b] = -1.0
+		}
+		return
+	}
+	acc := sa.acc
+	h := (sa.g3 ^ 0x517cc1b727220a95) * 0xbf58476d1ce4e5b9
+	h ^= h >> 27
+	h *= 0x94d049bb133111eb
+	h ^= h >> 31
+	bucket := int(h % 12)
+	if (h>>5)&1 == 0 {
+		acc[bucket] += 1.0
+	} else {
+		acc[bucket] -= 1.0
+	}
+	var sq float64
+	for i := 0; i < 12; i++ {
+		x := acc[i]
+		sq += float64(x * x)
+	}
+	if sq > 1e-12 {
+		inv := float32(1.0 / math.Sqrt(sq))
+		for i := 0; i < 12; i++ {
+			acc[i] *= inv
+		}
+	}
+	*dst = acc
+}
+
+// ==================== 24-Byte Window Entropy LUTs ====================
+
+var (
+	winEntropyLog2_24   = math.Log2(24.0)
+	winEntropyCLog2CLUT [25]float64
+)
+
+func init() {
+	for i := 2; i < len(winEntropyCLog2CLUT); i++ {
+		winEntropyCLog2CLUT[i] = float64(i) * math.Log2(float64(i))
+	}
+}
+
+func computeWin24Entropy(seg []byte) float64 {
+	var f [256]uint8
+	var touched [24]byte
+	nt := 0
+	for j := 0; j < 24; j++ {
+		b := seg[j]
+		if f[b] == 0 {
+			touched[nt] = b
+			nt++
+		}
+		f[b]++
+	}
+	var sum float64
+	for k := 0; k < nt; k++ {
+		b := touched[k]
+		c := int(f[b])
+		if c > 1 {
+			sum += winEntropyCLog2CLUT[c]
+		}
+	}
+	h := winEntropyLog2_24 - sum*(1.0/24.0)
+	if h < 0 {
+		h = 0
+	}
+	return h
+}
+
+// ==================== Streaming Multi-Layer Transducer & Base64 Peek ====================
+
+var (
+	asciiLowerLUT [256]byte
+	escapeCandLUT [256]bool
+)
+
+func init() {
+	for i := 0; i < 256; i++ {
+		b := byte(i)
+		if b >= 'A' && b <= 'Z' {
+			asciiLowerLUT[i] = b + ('a' - 'A')
+		} else {
+			asciiLowerLUT[i] = b
+		}
+		switch b {
+		case 0, '%', '\\', '&', '/', '$', '<',
+			0xc0, 0xc1, 0xc4, 0xe0, 0xe2, 0xe5, 0xef, 0xf0,
+			'0', '\'', '"':
+			escapeCandLUT[i] = true
+		}
+	}
+}
+
+func unhexByte(b byte) int {
+	switch {
+	case b >= '0' && b <= '9':
+		return int(b - '0')
+	case b >= 'a' && b <= 'f':
+		return int(b - 'a' + 10)
+	case b >= 'A' && b <= 'F':
+		return int(b - 'A' + 10)
+	default:
+		return -1
+	}
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isWordByteASCII(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isAlphaASCII(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func hasPrefixFoldBytes(s []byte, p string) bool {
+	if len(s) < len(p) {
+		return false
+	}
+	for i := 0; i < len(p); i++ {
+		if asciiLowerLUT[s[i]] != p[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasUTF8EvasionAt(src []byte, i, n int) bool {
+	b := src[i]
+	switch b {
+	case 0xc0, 0xc1:
+		return i+1 < n && src[i+1] >= 0x80 && src[i+1] <= 0xbf
+	case 0xc4:
+		return i+1 < n && (src[i+1] == 0x8a || src[i+1] == 0x8d)
+	case 0xe0:
+		return i+2 < n && src[i+1] == 0x80 && src[i+2] >= 0x80 && src[i+2] <= 0xbf
+	case 0xe2:
+		if i+2 < n && src[i+1] == 0x80 {
+			b3 := src[i+2]
+			return (b3 >= 0x8b && b3 <= 0x8f) || (b3 >= 0xaa && b3 <= 0xae)
+		}
+	case 0xe5:
+		return i+2 < n && src[i+1] == 0x98 && (src[i+2] == 0x8a || src[i+2] == 0x8d)
+	case 0xef:
+		return i+2 < n && ((src[i+1] == 0xbf && src[i+2] == 0xbd) || (src[i+1] == 0xbb && src[i+2] == 0xbf) ||
+			(src[i+1] == 0xbc && (src[i+2] == 0x8e || src[i+2] == 0x8f || src[i+2] == 0x9c || src[i+2] == 0x9e)))
+	case 0xf0:
+		return i+3 < n && src[i+1] == 0x80 && src[i+2] == 0x80 && src[i+3] >= 0x80 && src[i+3] <= 0xbf
+	}
+	return false
+}
+
+// hasEscapeTriggerAt matches secvec's encodingTriggerKindAt so benign JSON/JS/comments
+// never prematurely arm multi-layer decoding while evasion payloads trigger immediately.
+func hasEscapeTriggerAt(src []byte, i, n int) bool {
+	switch src[i] {
+	case 0:
+		return true
+	case 0xc0, 0xc1, 0xc4, 0xe0, 0xe2, 0xe5, 0xef, 0xf0:
+		return hasUTF8EvasionAt(src, i, n)
+	case '0':
+		return i+7 < n && (src[i+1]|0x20) == 'x' && src[i+2] == '2' && (src[i+3]|0x20) == 'e' &&
+			src[i+4] == '0' && (src[i+5]|0x20) == 'x' && src[i+6] == '2' && (src[i+7]|0x20) == 'e'
+	case '\'', '"':
+		return n < 512 && i > 0 && i+1 < n && src[i+1] == src[i] &&
+			(isAlphaASCII(src[i-1]) || src[i-1] == '/' || src[i-1] == '*')
+	case '<':
+		return i > 0 && i+2 < n && isAlphaASCII(src[i-1]) && src[i+2] == '>' &&
+			(src[i+1] == 'x' || src[i+1] == 'y' || src[i+1] == 'z' || src[i+1] == 'X')
+	case '%':
+		return i+2 < n && ((isHexByte(src[i+1]) && isHexByte(src[i+2])) ||
+			src[i+1] == 'u' || src[i+1] == 'U' ||
+			((src[i+1]|0x20) == 'b' && (src[i+2]|0x20) == 'g') ||
+			((src[i+1]|0x20) == 'q' && (src[i+2]|0x20) == 'f'))
+	case '\\':
+		if i+1 < n {
+			nx := src[i+1]
+			if nx == '"' {
+				return (i > 0 && (src[i-1] == '=' || src[i-1] == '<' || src[i-1] == '(')) ||
+					(i+2 < n && (src[i+2] == '<' || src[i+2] == '>' || src[i+2] == '=' || src[i+2] == ';' || src[i+2] == ',')) ||
+					(i+5 < n && src[i+2] == ' ' && ((src[i+3]|0x20) == 'o' && (src[i+4]|0x20) == 'r' && src[i+5] == ' '))
+			}
+			if nx == '/' {
+				return (i > 0 && src[i-1] == '<') ||
+					(i >= 2 && src[i-1] == ':' && i+3 < n && src[i+2] == '\\' && src[i+3] == '/')
+			}
+			if nx == '0' && i > 0 && i+2 < n && isAlphaASCII(src[i-1]) && isAlphaASCII(src[i+2]) {
+				return true
+			}
+			if nx == '\\' && i+2 < n && (isAlphaASCII(src[i+2]) || src[i+2] == '/') {
+				return true
+			}
+			if i+5 < n && isHexByte(nx) && isHexByte(src[i+2]) && src[i+3] == '\\' && isHexByte(src[i+4]) && isHexByte(src[i+5]) {
+				return true
+			}
+			if i+2 < n && (nx == 'x' || nx == 'X' || nx == 'u' || nx == 'U' || (nx >= '0' && nx <= '7')) {
+				return true
+			}
+			if isAlphaASCII(nx) && n < 512 && i > 0 && (src[i-1] == '{' || src[i-1] == ',' || (i >= 2 && src[i-2] == '<')) {
+				return true
+			}
+		}
+	case '&':
+		if i+3 < n {
+			nx := src[i+1]
+			return nx == '#' || nx == 'l' || nx == 'L' || nx == 'g' || nx == 'G' ||
+				nx == 'q' || nx == 'Q' || nx == 'a' || nx == 'A' ||
+				nx == 't' || nx == 'T' || nx == 'n' || nx == 'N' ||
+				nx == 'c' || nx == 'C' || nx == 's' || nx == 'S' || nx == 'r' || nx == 'R'
+		}
+	case '/':
+		if i+3 < n && src[i+1] == '*' {
+			if src[i+2] == '!' {
+				if src[i+3] == ' ' {
+					return i+4 < n && src[i+4] >= '0' && src[i+4] <= '9'
+				}
+				return src[i+3] != '\n' && src[i+3] != '\r' && src[i+3] != '*'
+			}
+			return (src[i+2] == '*' && src[i+3] == '/') || (i > 0 && isWordByteASCII(src[i-1]))
+		}
+	case '$':
+		if i+4 < n && src[i+1] == '{' {
+			nx := src[i+2]
+			return nx == '$' || nx == ':' || nx == 'l' || nx == 'L' || nx == 'u' || nx == 'U' || nx == 'e' || nx == 'E'
+		}
+	}
+	return false
+}
+
+type decodeStageBuf struct {
+	data    []byte
+	rawFrom []int32
+	rawTo   []int32
+	head    int
+	tail    int
+
+	inCSSHexRun      bool
+	tagOpenAge       int // -1 when outside short <tag...>
+	lastOutByte      byte
+	hasLastOut       bool
+	changed          bool
+	shortFlagsReady  bool
+	stripJSONSplit   bool
+	stripShellDblBS  bool
+	stripShellEmptyQ bool
+	stripEscELBraces bool
+	convertQueryPlus bool
+}
+
+func (sb *decodeStageBuf) reset() {
+	sb.head = 0
+	sb.tail = 0
+	sb.inCSSHexRun = false
+	sb.tagOpenAge = -1
+	sb.lastOutByte = 0
+	sb.hasLastOut = false
+	sb.changed = false
+	sb.shortFlagsReady = false
+	sb.stripJSONSplit = false
+	sb.stripShellDblBS = false
+	sb.stripShellEmptyQ = false
+	sb.stripEscELBraces = false
+	sb.convertQueryPlus = false
+}
+
+func (sb *decodeStageBuf) ensure(capBytes int) {
+	if cap(sb.data) < capBytes {
+		sb.data = make([]byte, capBytes)
+		sb.rawFrom = make([]int32, capBytes)
+		sb.rawTo = make([]int32, capBytes)
+	}
+}
+
+func (sb *decodeStageBuf) push(b byte, rf, rt int32) {
+	if sb.tail >= len(sb.data) {
+		sb.compact()
+		if sb.tail >= len(sb.data) {
+			return
+		}
+	}
+	sb.data[sb.tail] = b
+	sb.rawFrom[sb.tail] = rf
+	sb.rawTo[sb.tail] = rt
+	sb.tail++
+}
+
+func (sb *decodeStageBuf) compact() {
+	if sb.head == 0 {
+		return
+	}
+	rem := sb.tail - sb.head
+	if rem > 0 {
+		copy(sb.data[:rem], sb.data[sb.head:sb.tail])
+		copy(sb.rawFrom[:rem], sb.rawFrom[sb.head:sb.tail])
+		copy(sb.rawTo[:rem], sb.rawTo[sb.head:sb.tail])
+	}
+	sb.head = 0
+	sb.tail = rem
+}
+
+type stage0State struct {
+	inCSSHexRun       bool
+	tagOpenAge        int
+	lastOutByte       byte
+	hasLastOut        bool
+	seenSpace         bool
+	queryPlusChecked  bool
+	convertQueryPlus  bool
+	shortFlagsChecked bool
+	stripJSONSplit    bool
+	stripShellDblBS   bool
+	stripShellEmptyQ  bool
+	stripEscELBraces  bool
+}
+
+func (s *stage0State) reset() {
+	*s = stage0State{tagOpenAge: -1}
+}
+
+func computeShortStripFlags(src []byte) (jsonSplit, dblBS, emptyQ, escEL bool) {
+	n := len(src)
+	if n < 10 || n >= 512 {
+		return false, false, false, false
+	}
+	if src[0] != '{' && src[0] != '[' && bytes.Count(src, []byte(`\",\"`)) >= 2 {
+		jsonSplit = true
+	}
+	if bytes.Contains(src, []byte(`$\{`)) && bytes.Contains(src, []byte(`::`)) {
+		escEL = true
+	}
+	if bytes.IndexAny(src, ";|&{") >= 0 {
+		if bytes.Count(src, []byte(`\\`)) >= 4 {
+			dblBS = true
+		}
+		if bytes.Contains(src, []byte(`''`)) || bytes.Contains(src, []byte(`""`)) {
+			emptyQ = true
+		}
+	}
+	return
+}
+
+func isSplitURISchemeAt(prevBytes []byte, src []byte) bool {
+	if len(prevBytes) == 0 || !isAlphaASCII(prevBytes[len(prevBytes)-1]) {
+		return false
+	}
+	var word [16]byte
+	back := len(prevBytes)
+	for back > 0 && len(prevBytes)-back < 10 && isAlphaASCII(prevBytes[back-1]) {
+		back--
+	}
+	wl := 0
+	for k := back; k < len(prevBytes) && wl < 15; k++ {
+		word[wl] = asciiLowerLUT[prevBytes[k]]
+		wl++
+	}
+	j := 0
+	foundColon := false
+	n := len(src)
+	for j < n && j < 24 && wl < 15 {
+		c := src[j]
+		if c == '\t' || c == '\r' || c == '\n' {
+			j++
+			continue
+		}
+		if c == ':' {
+			foundColon = true
+			break
+		}
+		if isAlphaASCII(c) {
+			word[wl] = asciiLowerLUT[c]
+			wl++
+			j++
+			continue
+		}
+		break
+	}
+	if !foundColon {
+		return false
+	}
+	return bytes.Equal(word[:wl], []byte("javascript")) || bytes.Equal(word[:wl], []byte("vbscript"))
+}
+
+func cssHexEscapeAt(src []byte) (byte, int, bool) {
+	if len(src) < 3 || src[0] != '\\' {
+		return 0, 0, false
+	}
+	h1, h2 := unhexByte(src[1]), unhexByte(src[2])
+	if h1 < 0 || h2 < 0 {
+		return 0, 0, false
+	}
+	val := byte((h1 << 4) | h2)
+	if val < 0x20 || val > 0x7e {
+		return 0, 0, false
+	}
+	adv := 3
+	if len(src) > 3 && src[3] == ' ' {
+		adv = 4
+	}
+	return val, adv, true
+}
+
+func countConsecutiveCSSHex(src []byte) int {
+	cnt := 0
+	pos := 0
+	for pos < len(src) && cnt < 4 {
+		_, adv, ok := cssHexEscapeAt(src[pos:])
+		if !ok {
+			break
+		}
+		cnt++
+		pos += adv
+	}
+	return cnt
+}
+
+func decodeHTMLEntity(s []byte) (byte, int) {
+	if len(s) >= 4 && s[1] == '#' {
+		if s[2] == 'x' || s[2] == 'X' {
+			j := 3
+			for j < len(s) && j < 40 && s[j] == '0' {
+				j++
+			}
+			sigStart := j
+			val := 0
+			for j < len(s) && j-sigStart < 6 && s[j] != ';' {
+				h := unhexByte(s[j])
+				if h < 0 {
+					break
+				}
+				if val < 0x10000 {
+					val = (val << 4) | h
+				}
+				j++
+			}
+			if j > 3 && val > 0 && val < 128 {
+				if j < len(s) && s[j] == ';' {
+					return byte(val), j + 1
+				}
+				if j >= 5 && (j == len(s) || !isAlphaASCII(s[j])) {
+					return byte(val), j
+				}
+			}
+			return 0, 0
+		}
+		j := 2
+		for j < len(s) && j < 40 && s[j] == '0' {
+			j++
+		}
+		sigStart := j
+		val := 0
+		for j < len(s) && j-sigStart < 6 && s[j] != ';' {
+			if s[j] < '0' || s[j] > '9' {
+				break
+			}
+			if val < 100000 {
+				val = val*10 + int(s[j]-'0')
+			}
+			j++
+		}
+		if j > 2 && val > 0 && val < 128 {
+			if j < len(s) && s[j] == ';' {
+				return byte(val), j + 1
+			}
+			if j >= 4 && (j == len(s) || !isAlphaASCII(s[j])) {
+				return byte(val), j
+			}
+		}
+		return 0, 0
+	}
+	switch {
+	case hasPrefixFoldBytes(s, "&lt;"):
+		return '<', 4
+	case hasPrefixFoldBytes(s, "&gt;"):
+		return '>', 4
+	case hasPrefixFoldBytes(s, "&amp;"):
+		return '&', 5
+	case hasPrefixFoldBytes(s, "&quot;"):
+		return '"', 6
+	case hasPrefixFoldBytes(s, "&apos;"):
+		return '\'', 6
+	case hasPrefixFoldBytes(s, "&tab;"):
+		return '\t', 5
+	case hasPrefixFoldBytes(s, "&newline;"):
+		return '\n', 9
+	case hasPrefixFoldBytes(s, "&comma;"):
+		return ',', 7
+	case hasPrefixFoldBytes(s, "&colon;"):
+		return ':', 7
+	case hasPrefixFoldBytes(s, "&sol;"):
+		return '/', 5
+	case hasPrefixFoldBytes(s, "&lpar;"):
+		return '(', 6
+	case hasPrefixFoldBytes(s, "&rpar;"):
+		return ')', 6
+	}
+	return 0, 0
+}
+
+func unrollLookupChar(s []byte) (byte, int) {
+	limit := len(s)
+	if limit > 36 {
+		limit = 36
+	}
+	end := -1
+	for i := 2; i < limit; i++ {
+		if s[i] == '$' && i+1 < limit && s[i+1] == '{' {
+			return 0, 0
+		}
+		if s[i] == '}' {
+			end = i
+			break
+		}
+	}
+	if end < 4 {
+		return 0, 0
+	}
+	inner := s[2:end]
+	if hasPrefixFoldBytes(inner, "lower:") && len(inner) == 7 {
+		return inner[6], end + 1
+	}
+	if hasPrefixFoldBytes(inner, "upper:") && len(inner) == 7 {
+		return inner[6], end + 1
+	}
+	for i := 0; i+2 < len(inner); i++ {
+		if inner[i] == ':' && inner[i+1] == '-' && i+3 == len(inner) {
+			return inner[i+2], end + 1
+		}
+	}
+	return 0, 0
+}
+
+// decodeStepResult describes the output of decoding at src[0..].
+type decodeStepResult struct {
+	consumed  int
+	emitLen   int
+	emit      [3]byte
+	changed   bool
+	inCSSHex  bool
+	isComment bool // true if commentHits already incremented
+}
+
+// decodeOneStep decodes a single escape or normalized token at src[0:].
+// prevTrail holds up to 10 recently emitted bytes for lookbehind checks.
+func decodeOneStep(
+	src []byte,
+	prevTrail []byte,
+	pass int,
+	convertQueryPlus, stripJSONSplit, stripShellDblBS, stripShellEmptyQ, stripEscELBraces bool,
+	inCSSHexRun bool,
+	tagOpenAge int,
+	stats *StreamStats,
+) decodeStepResult {
+	n := len(src)
+	b := src[0]
+	var res decodeStepResult
+	var lastByte byte
+	hasLast := len(prevTrail) > 0
+	if hasLast {
+		lastByte = prevTrail[len(prevTrail)-1]
+	}
+
+	if b == 0 {
+		stats.NullBytes++
+		res.consumed = 1
+		res.emitLen = 1
+		res.emit[0] = ' '
+		res.changed = true
+		return res
+	}
+	// Raw 2-byte overlong UTF-8
+	if (b == 0xc0 || b == 0xc1) && n > 1 && src[1] >= 0x80 && src[1] <= 0xbf {
+		dec := src[1] & 0x3f
+		if b == 0xc1 {
+			dec |= 0x40
+		}
+		if dec == 0 {
+			stats.NullBytes++
+			dec = ' '
+		}
+		stats.HexUniEsc++
+		stats.EvasionUnicodeHits++
+		res.consumed = 2
+		res.emitLen = 1
+		res.emit[0] = asciiLowerLUT[dec]
+		res.changed = true
+		return res
+	}
+	// Raw 3-byte overlong UTF-8
+	if b == 0xe0 && n > 2 && src[1] == 0x80 && src[2] >= 0x80 && src[2] <= 0xbf {
+		dec := src[2] & 0x3f
+		if dec == 0 {
+			stats.NullBytes++
+			dec = ' '
+		}
+		stats.HexUniEsc++
+		stats.EvasionUnicodeHits++
+		res.consumed = 3
+		res.emitLen = 1
+		res.emit[0] = asciiLowerLUT[dec]
+		res.changed = true
+		return res
+	}
+	// Raw 4-byte overlong UTF-8
+	if b == 0xf0 && n > 3 && src[1] == 0x80 && src[2] == 0x80 && src[3] >= 0x80 && src[3] <= 0xbf {
+		dec := src[3] & 0x3f
+		if dec == 0 {
+			stats.NullBytes++
+			dec = ' '
+		}
+		stats.HexUniEsc++
+		stats.EvasionUnicodeHits++
+		res.consumed = 4
+		res.emitLen = 1
+		res.emit[0] = asciiLowerLUT[dec]
+		res.changed = true
+		return res
+	}
+	// UTF-8 CRLF truncation
+	if b == 0xc4 && n > 1 && (src[1] == 0x8a || src[1] == 0x8d) {
+		stats.HexUniEsc++
+		stats.EvasionUnicodeHits++
+		res.consumed = 2
+		res.emitLen = 1
+		if src[1] == 0x8a {
+			res.emit[0] = '\n'
+		} else {
+			res.emit[0] = '\r'
+		}
+		res.changed = true
+		return res
+	}
+	if b == 0xe5 && n > 2 && src[1] == 0x98 && (src[2] == 0x8a || src[2] == 0x8d) {
+		stats.HexUniEsc++
+		stats.EvasionUnicodeHits++
+		res.consumed = 3
+		res.emitLen = 1
+		if src[2] == 0x8a {
+			res.emit[0] = '\n'
+		} else {
+			res.emit[0] = '\r'
+		}
+		res.changed = true
+		return res
+	}
+	// UTF-8 invisible evasion chars
+	if b == 0xe2 && n > 2 && src[1] == 0x80 && ((src[2] >= 0x8b && src[2] <= 0x8f) || (src[2] >= 0xaa && src[2] <= 0xae)) {
+		asciiNeighbor := (hasLast && lastByte < 0x80 && lastByte > ' ') || (n > 3 && src[3] < 0x80 && src[3] > ' ')
+		if asciiNeighbor {
+			stats.HexUniEsc++
+			stats.EvasionUnicodeHits++
+		}
+		res.consumed = 3
+		res.changed = true
+		return res
+	}
+	if b == 0xef && n > 2 {
+		asciiNeighbor := (hasLast && lastByte < 0x80 && lastByte > ' ') || (n > 3 && src[3] < 0x80 && src[3] > ' ')
+		if (src[1] == 0xbf && src[2] == 0xbd) || (src[1] == 0xbb && src[2] == 0xbf) {
+			if asciiNeighbor {
+				stats.HexUniEsc++
+				stats.EvasionUnicodeHits++
+			}
+			res.consumed = 3
+			res.changed = true
+			return res
+		}
+		if src[1] == 0xbc && (src[2] == 0x8e || src[2] == 0x8f || src[2] == 0x9c || src[2] == 0x9e) {
+			if asciiNeighbor {
+				stats.HexUniEsc++
+				stats.EvasionUnicodeHits++
+			}
+			switch src[2] {
+			case 0x8e:
+				res.emit[0] = '.'
+			case 0x8f:
+				res.emit[0] = '/'
+			case 0x9c:
+				res.emit[0] = '<'
+			case 0x9e:
+				res.emit[0] = '>'
+			}
+			res.consumed = 3
+			res.emitLen = 1
+			res.changed = true
+			return res
+		}
+	}
+	// Hex-literal path traversal 0x2e0x2e...
+	if b == '0' && n >= 8 && (src[1] == 'x' || src[1] == 'X') && src[2] == '2' && (src[3] == 'e' || src[3] == 'E') &&
+		src[4] == '0' && (src[5] == 'x' || src[5] == 'X') && src[6] == '2' && (src[7] == 'e' || src[7] == 'E') {
+		stats.HexUniEsc += 2
+		stats.EvasionUnicodeHits += 2
+		res.emit[0] = '.'
+		res.emit[1] = '.'
+		res.emitLen = 2
+		res.consumed = 8
+		if n >= 12 && src[8] == '0' && (src[9] == 'x' || src[9] == 'X') {
+			if src[10] == '2' && (src[11] == 'f' || src[11] == 'F') {
+				res.consumed = 12
+				res.emit[0] = '.'
+				res.emit[1] = '.'
+				res.emit[2] = '/'
+				res.emitLen = 3
+			} else if src[10] == '5' && (src[11] == 'c' || src[11] == 'C') {
+				res.consumed = 12
+				res.emit[0] = '.'
+				res.emit[1] = '.'
+				res.emit[2] = '\\'
+				res.emitLen = 3
+			}
+		}
+		res.changed = true
+		return res
+	}
+	// Split URI scheme control chars
+	if (b == '\t' || b == '\r' || b == '\n') && isSplitURISchemeAt(prevTrail, src) {
+		res.consumed = 1
+		res.changed = true
+		return res
+	}
+	if convertQueryPlus && b == '+' {
+		res.consumed = 1
+		res.emitLen = 1
+		res.emit[0] = ' '
+		res.changed = true
+		return res
+	}
+	// Dummy single-letter HTML tags <x>/<y>/<z>
+	if b == '<' && n >= 3 && hasLast && isAlphaASCII(lastByte) &&
+		(src[1]|0x20 == 'x' || src[1]|0x20 == 'y' || src[1]|0x20 == 'z') && src[2] == '>' {
+		stats.HexUniEsc++
+		stats.EvasionUnicodeHits++
+		res.consumed = 3
+		res.changed = true
+		return res
+	}
+	// Shell empty quotes '' / ""
+	if stripShellEmptyQ && (b == '\'' || b == '"') && n >= 2 && src[1] == b &&
+		hasLast && (isAlphaASCII(lastByte) || lastByte == '/' || lastByte == '*') {
+		stats.HexUniEsc++
+		stats.EvasionUnicodeHits++
+		res.consumed = 2
+		res.changed = true
+		return res
+	}
+	// Non-JSON escaped quote-comma SQLi keyword splitting: \",\"
+	if stripJSONSplit && b == '\\' && n >= 6 && hasLast && isAlphaASCII(lastByte) &&
+		src[1] == '"' && src[2] == ',' && src[3] == '\\' && src[4] == '"' && isAlphaASCII(src[5]) {
+		stats.HexUniEsc++
+		stats.EvasionUnicodeHits++
+		res.consumed = 5
+		res.changed = true
+		return res
+	}
+	// 1. Percent encoding
+	if b == '%' && n >= 3 {
+		if n >= 6 && asciiLowerLUT[src[1]] == 'b' && asciiLowerLUT[src[2]] == 'g' && src[3] == '%' &&
+			asciiLowerLUT[src[4]] == 'q' && asciiLowerLUT[src[5]] == 'f' {
+			stats.HexUniEsc++
+			stats.EvasionUnicodeHits++
+			res.consumed = 6
+			res.emitLen = 1
+			res.emit[0] = '/'
+			res.changed = true
+			return res
+		}
+		hi, lo := unhexByte(src[1]), unhexByte(src[2])
+		if hi >= 0 && lo >= 0 {
+			dec := byte((hi << 4) | lo)
+			if pass == 0 {
+				stats.URLEncBytes += 3
+			}
+			if (dec == 0xc0 || dec == 0xc1) && n >= 6 && src[3] == '%' {
+				c4, c5 := asciiLowerLUT[src[4]], asciiLowerLUT[src[5]]
+				hi2, lo2 := unhexByte(c4), unhexByte(c5)
+				if hi2 >= 0 && lo2 >= 0 {
+					b2 := byte((hi2 << 4) | lo2)
+					if b2 >= 0x80 && b2 <= 0xbf {
+						if pass == 0 {
+							stats.URLEncBytes += 3
+						}
+						ov := b2 & 0x3f
+						if dec == 0xc1 {
+							ov |= 0x40
+						}
+						if ov == 0 {
+							stats.NullBytes++
+							ov = ' '
+						}
+						stats.HexUniEsc++
+						stats.EvasionUnicodeHits++
+						res.consumed = 6
+						res.emitLen = 1
+						res.emit[0] = asciiLowerLUT[ov]
+						res.changed = true
+						return res
+					}
+					if dec == 0xc0 && b2 == 0x2e {
+						if pass == 0 {
+							stats.URLEncBytes += 3
+						}
+						stats.HexUniEsc++
+						stats.EvasionUnicodeHits++
+						res.consumed = 6
+						res.emitLen = 1
+						res.emit[0] = '.'
+						res.changed = true
+						return res
+					}
+					if dec == 0xc1 && b2 == 0x1c {
+						if pass == 0 {
+							stats.URLEncBytes += 3
+						}
+						stats.HexUniEsc++
+						stats.EvasionUnicodeHits++
+						res.consumed = 6
+						res.emitLen = 1
+						res.emit[0] = '/'
+						res.changed = true
+						return res
+					}
+				} else if (dec == 0xc0 && ((c4 == 'q' && c5 == 'f') || (c4 == '9' && c5 == 'v'))) ||
+					(dec == 0xc1 && c4 == 'p' && c5 == 'c') {
+					stats.HexUniEsc++
+					stats.EvasionUnicodeHits++
+					res.consumed = 6
+					res.emitLen = 1
+					if dec == 0xc1 {
+						res.emit[0] = '\\'
+					} else {
+						res.emit[0] = '/'
+					}
+					res.changed = true
+					return res
+				}
+			}
+			if dec == 0xe0 && n >= 9 && src[3] == '%' && src[6] == '%' {
+				h2a, h2b := unhexByte(src[4]), unhexByte(src[5])
+				h3a, h3b := unhexByte(src[7]), unhexByte(src[8])
+				if h2a == 8 && h2b == 0 && h3a >= 8 && h3a <= 11 && h3b >= 0 {
+					b3 := byte((h3a << 4) | h3b)
+					ov := b3 & 0x3f
+					if pass == 0 {
+						stats.URLEncBytes += 6
+					}
+					stats.HexUniEsc++
+					stats.EvasionUnicodeHits++
+					if ov == 0 {
+						stats.NullBytes++
+						ov = ' '
+					}
+					res.consumed = 9
+					res.emitLen = 1
+					res.emit[0] = asciiLowerLUT[ov]
+					res.changed = true
+					return res
+				}
+			}
+			if dec == 0xf0 && n >= 12 && src[3] == '%' && src[6] == '%' && src[9] == '%' {
+				if unhexByte(src[4]) == 8 && unhexByte(src[5]) == 0 && unhexByte(src[7]) == 8 && unhexByte(src[8]) == 0 {
+					h4a, h4b := unhexByte(src[10]), unhexByte(src[11])
+					if h4a >= 8 && h4a <= 11 && h4b >= 0 {
+						ov := byte((h4a<<4)|h4b) & 0x3f
+						if pass == 0 {
+							stats.URLEncBytes += 9
+						}
+						stats.HexUniEsc++
+						stats.EvasionUnicodeHits++
+						if ov == 0 {
+							stats.NullBytes++
+							ov = ' '
+						}
+						res.consumed = 12
+						res.emitLen = 1
+						res.emit[0] = asciiLowerLUT[ov]
+						res.changed = true
+						return res
+					}
+				}
+			}
+			if dec == 0 {
+				stats.NullBytes++
+				dec = ' '
+			}
+			if (dec == '\t' || dec == '\r' || dec == '\n') && hasLast && isAlphaASCII(lastByte) && n > 3 {
+				nx := src[3]
+				if dec == '\t' && (isAlphaASCII(nx) || nx == ':' || nx == '&' || nx == '%') {
+					res.consumed = 3
+					res.changed = true
+					return res
+				}
+				if nx == ':' || (len(prevTrail) >= 4 && bytes.HasSuffix(prevTrail, []byte("java")) && hasPrefixFoldBytes(src[3:], "script")) {
+					res.consumed = 3
+					res.changed = true
+					return res
+				}
+			}
+			res.consumed = 3
+			res.emitLen = 1
+			res.emit[0] = asciiLowerLUT[dec]
+			res.changed = true
+			return res
+		}
+		if (src[1] == 'u' || src[1] == 'U') && n >= 6 {
+			h1, h2, h3, h4 := unhexByte(src[2]), unhexByte(src[3]), unhexByte(src[4]), unhexByte(src[5])
+			if h1 >= 0 && h2 >= 0 && h3 >= 0 && h4 >= 0 {
+				cp := (h1 << 12) | (h2 << 8) | (h3 << 4) | h4
+				var mapped byte
+				switch {
+				case cp > 0 && cp < 128:
+					mapped = asciiLowerLUT[byte(cp)]
+				case cp == 0xff0e:
+					mapped = '.'
+				case cp == 0x2215 || cp == 0xff0f:
+					mapped = '/'
+				case cp == 0x2216 || cp == 0xff3c:
+					mapped = '\\'
+				case cp == 0xff1c:
+					mapped = '<'
+				case cp == 0xff1e:
+					mapped = '>'
+				case cp == 0xff07:
+					mapped = '\''
+				case cp == 0xff02:
+					mapped = '"'
+				}
+				if mapped != 0 {
+					stats.HexUniEsc++
+					stats.EvasionUnicodeHits++
+					res.consumed = 6
+					res.emitLen = 1
+					res.emit[0] = mapped
+					res.changed = true
+					return res
+				}
+			}
+		}
+	}
+	// 2. Backslash escapes
+	if b == '\\' && n >= 2 {
+		nx := src[1]
+		if nx == '0' && hasLast && isAlphaASCII(lastByte) && n >= 3 && isAlphaASCII(src[2]) {
+			stats.NullBytes++
+			res.consumed = 2
+			res.changed = true
+			return res
+		}
+		if val, adv, ok := cssHexEscapeAt(src); ok && (inCSSHexRun || countConsecutiveCSSHex(src) >= 3) {
+			stats.HexUniEsc++
+			res.consumed = adv
+			res.emitLen = 1
+			res.emit[0] = asciiLowerLUT[val]
+			res.changed = true
+			res.inCSSHex = true
+			return res
+		}
+		if stripShellDblBS && nx == '\\' && n >= 3 && (isAlphaASCII(src[2]) || src[2] == '/') {
+			stats.HexUniEsc++
+			res.consumed = 2
+			res.changed = true
+			return res
+		}
+		if stripShellEmptyQ && isAlphaASCII(nx) && hasLast && (lastByte == '{' || lastByte == ',' || isAlphaASCII(lastByte)) {
+			stats.HexUniEsc++
+			res.consumed = 1
+			res.changed = true
+			return res
+		}
+		if stripEscELBraces && (nx == '{' || nx == '}') {
+			stats.HexUniEsc++
+			res.consumed = 2
+			res.emitLen = 1
+			res.emit[0] = nx
+			res.changed = true
+			return res
+		}
+		if tagOpenAge >= 0 && tagOpenAge <= 24 && (isAlphaASCII(nx) || nx == '>') {
+			stats.HexUniEsc++
+			res.consumed = 1
+			res.changed = true
+			return res
+		}
+		if pass == 0 && (nx == '"' || nx == '/') {
+			res.consumed = 2
+			res.emitLen = 1
+			res.emit[0] = nx
+			res.changed = true
+			return res
+		}
+		if n >= 3 {
+			if n >= 4 && (nx == 'x' || nx == 'X') {
+				hi, lo := unhexByte(src[2]), unhexByte(src[3])
+				if hi >= 0 && lo >= 0 {
+					stats.HexUniEsc++
+					res.consumed = 4
+					res.emitLen = 1
+					res.emit[0] = asciiLowerLUT[byte((hi<<4)|lo)]
+					res.changed = true
+					return res
+				}
+			}
+			if n >= 6 && (nx == 'u' || nx == 'U') {
+				h1, h2, h3, h4 := unhexByte(src[2]), unhexByte(src[3]), unhexByte(src[4]), unhexByte(src[5])
+				if h1 == 0 && h2 == 0 && h3 >= 0 && h4 >= 0 {
+					stats.HexUniEsc++
+					res.consumed = 6
+					res.emitLen = 1
+					res.emit[0] = asciiLowerLUT[byte((h3<<4)|h4)]
+					res.changed = true
+					return res
+				}
+			}
+			if n >= 4 && nx == '1' && src[2] >= '0' && src[2] <= '7' && src[3] >= '0' && src[3] <= '7' {
+				val := 64 + int(src[2]-'0')*8 + int(src[3]-'0')
+				if val >= 64 && val < 127 {
+					stats.HexUniEsc++
+					res.consumed = 4
+					res.emitLen = 1
+					res.emit[0] = asciiLowerLUT[byte(val)]
+					res.changed = true
+					return res
+				}
+			}
+			if nx == '7' && (src[2] == '4' || src[2] == '5' || src[2] == '6') {
+				stats.HexUniEsc++
+				res.consumed = 3
+				res.emitLen = 1
+				res.emit[0] = byte(56 + int(src[2]-'0'))
+				res.changed = true
+				return res
+			}
+		}
+	}
+	// 3. HTML entities
+	if b == '&' && n >= 4 {
+		if dec, adv := decodeHTMLEntity(src); adv > 0 {
+			stats.HTMLEntCount++
+			if dec < 0x20 && hasLast && isAlphaASCII(lastByte) {
+				res.consumed = adv
+				res.changed = true
+				return res
+			}
+			res.consumed = adv
+			res.emitLen = 1
+			res.emit[0] = asciiLowerLUT[dec]
+			res.changed = true
+			return res
+		}
+	}
+	// 4. Log4j/EL single-char lookup
+	if b == '$' && n >= 5 && src[1] == '{' {
+		if ch, adv := unrollLookupChar(src); adv > 0 {
+			stats.HexUniEsc++
+			res.consumed = adv
+			res.emitLen = 1
+			res.emit[0] = asciiLowerLUT[ch]
+			res.changed = true
+			return res
+		}
+	}
+	// 5. SQL inline comments
+	if b == '/' && n >= 4 && src[1] == '*' {
+		if src[2] == '!' && src[3] != '\n' && src[3] != '\r' && src[3] != ' ' && src[3] != '*' {
+			stats.CommentHits += 2
+			j := 3
+			for j < n && src[j] >= '0' && src[j] <= '9' {
+				j++
+			}
+			res.consumed = j
+			res.emitLen = 1
+			res.emit[0] = ' '
+			res.changed = true
+			res.isComment = true
+			return res
+		}
+		end := -1
+		limit := 1026
+		if limit > n {
+			limit = n
+		}
+		hasNL := false
+		for j := 2; j+1 < limit; j++ {
+			if src[j] == '\n' {
+				hasNL = true
+				break
+			}
+			if src[j] == '*' && src[j+1] == '/' {
+				end = j + 2
+				break
+			}
+		}
+		if end > 0 && !hasNL {
+			stats.CommentHits++
+			res.consumed = end
+			res.emitLen = 1
+			res.emit[0] = ' '
+			res.changed = true
+			res.isComment = true
+			return res
+		}
+	}
+	if b == '*' && n >= 2 && src[1] == '/' && stats.CommentHits > 0 {
+		res.consumed = 2
+		res.emitLen = 1
+		res.emit[0] = ' '
+		res.changed = true
+		res.isComment = true
+		return res
+	}
+
+	res.consumed = 1
+	res.emitLen = 1
+	res.emit[0] = asciiLowerLUT[b]
+	res.changed = false
+	return res
+}
+
+// ==================== Streaming Base64 / JWT Candidate Tracker ====================
+
+var b64BodyLUT [256]bool
+
+func init() {
+	for i := 0; i < 256; i++ {
+		c := byte(i)
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' {
+			b64BodyLUT[i] = true
+		}
+	}
+}
+
+type b64Tracker struct {
+	jwtPos     int
+	jwtStart   int
+	jwtEnd     int
+	jwtMatched bool
+	jwtActive  bool
+	jwtInFence bool
+
+	curStart    int
+	curPad      int
+	curInFence  bool
+	bestFrom    int
+	bestTo      int
+	bestInFence bool
+}
+
+func (bt *b64Tracker) reset() {
+	bt.jwtPos = 0
+	bt.jwtStart = -1
+	bt.jwtEnd = -1
+	bt.jwtMatched = false
+	bt.jwtActive = false
+	bt.jwtInFence = false
+	bt.curStart = -1
+	bt.curPad = 0
+	bt.curInFence = false
+	bt.bestFrom = 0
+	bt.bestTo = 0
+	bt.bestInFence = false
+}
+
+func (bt *b64Tracker) step(b byte, i int, inFence bool) {
+	// 1. Track first JWT header "eyJ"
+	if !bt.jwtMatched {
+		if bt.jwtActive {
+			if b64BodyLUT[b] {
+				bt.jwtEnd = i + 1
+			} else {
+				l := bt.jwtEnd - bt.jwtStart
+				if l >= 12 && l <= 320 {
+					bt.jwtMatched = true
+				}
+				bt.jwtActive = false
+				bt.jwtPos = 0
+			}
+		}
+		if !bt.jwtMatched && !bt.jwtActive {
+			switch bt.jwtPos {
+			case 0:
+				if b == 'e' {
+					bt.jwtPos = 1
+				}
+			case 1:
+				if b == 'y' {
+					bt.jwtPos = 2
+				} else if b == 'e' {
+					bt.jwtPos = 1
+				} else {
+					bt.jwtPos = 0
+				}
+			case 2:
+				if b == 'J' {
+					bt.jwtActive = true
+					bt.jwtStart = i - 2
+					bt.jwtEnd = i + 1
+					bt.jwtInFence = inFence
+					bt.jwtPos = 0
+				} else if b == 'e' {
+					bt.jwtPos = 1
+				} else {
+					bt.jwtPos = 0
+				}
+			}
+		}
+	}
+
+	// 2. Track longest Base64 run (matching tryDecodeBase64Peek)
+	if b64BodyLUT[b] {
+		if bt.curPad > 0 {
+			// Previous token ended with '=' padding, start a new run here
+			l := i - bt.curStart
+			if l >= 12 && l > bt.bestTo-bt.bestFrom {
+				bt.bestFrom, bt.bestTo, bt.bestInFence = bt.curStart, i, bt.curInFence
+			}
+			bt.curStart = i
+			bt.curPad = 0
+			bt.curInFence = inFence
+		} else if bt.curStart < 0 {
+			bt.curStart = i
+			bt.curInFence = inFence
+		}
+	} else if b == '=' {
+		if bt.curStart >= 0 {
+			if bt.curPad < 2 {
+				bt.curPad++
+				if bt.curPad == 2 {
+					end := i + 1
+					l := end - bt.curStart
+					if l >= 12 && l > bt.bestTo-bt.bestFrom {
+						bt.bestFrom, bt.bestTo, bt.bestInFence = bt.curStart, end, bt.curInFence
+					}
+					bt.curStart = -1
+					bt.curPad = 0
+				}
+			}
+		}
+	} else if bt.curStart >= 0 {
+		l := i - bt.curStart
+		if bt.curPad > 0 {
+			if l >= 12 && l > bt.bestTo-bt.bestFrom {
+				bt.bestFrom, bt.bestTo, bt.bestInFence = bt.curStart, i, bt.curInFence
+			}
+		} else if l > bt.bestTo-bt.bestFrom {
+			bt.bestFrom, bt.bestTo, bt.bestInFence = bt.curStart, i, bt.curInFence
+		}
+		bt.curStart = -1
+		bt.curPad = 0
+	}
+}
+
+func (bt *b64Tracker) finish(raw []byte, limit int, b64Buf *[512]byte, stats *StreamStats) bool {
+	if limit > len(raw) {
+		limit = len(raw)
+	}
+	if !bt.jwtMatched && bt.jwtActive {
+		l := bt.jwtEnd - bt.jwtStart
+		if l >= 12 && l <= 320 {
+			bt.jwtMatched = true
+		}
+	}
+	if bt.curStart >= 0 {
+		l := limit - bt.curStart
+		if bt.curPad > 0 {
+			if l >= 12 && l > bt.bestTo-bt.bestFrom {
+				bt.bestFrom, bt.bestTo, bt.bestInFence = bt.curStart, limit, bt.curInFence
+			}
+		} else if l > bt.bestTo-bt.bestFrom {
+			bt.bestFrom, bt.bestTo, bt.bestInFence = bt.curStart, limit, bt.curInFence
+		}
+	}
+
+	writePos := 0
+	wroteJWT := false
+	wroteBest := false
+	if bt.jwtMatched {
+		nextPos := appendDecodedB64TokenInto(raw[bt.jwtStart:bt.jwtEnd], b64Buf, writePos, false, stats)
+		wroteJWT = nextPos > writePos
+		writePos = nextPos
+	}
+	bestLen := bt.bestTo - bt.bestFrom
+	if bestLen < 16 {
+		return wroteJWT && bt.jwtInFence
+	}
+	if bestLen > 680 {
+		bestLen = 680
+	}
+	seg := raw[bt.bestFrom : bt.bestFrom+bestLen]
+	hasUpper, hasLower, hasDigitOrPad, hasB64Punct := false, false, false, false
+	for _, b := range seg {
+		switch {
+		case b >= 'A' && b <= 'Z':
+			hasUpper = true
+		case b >= 'a' && b <= 'z':
+			hasLower = true
+		case b >= '0' && b <= '9':
+			hasDigitOrPad = true
+		case b == '=' || b == '+' || b == '/' || b == '-' || b == '_':
+			hasDigitOrPad = true
+			hasB64Punct = true
+		}
+	}
+	if !hasB64Punct && len(seg) < 24 {
+		return wroteJWT && bt.jwtInFence
+	}
+	if bestLen < 20 && !hasB64Punct {
+		return wroteJWT && bt.jwtInFence
+	}
+	if !(hasUpper && (hasLower || hasDigitOrPad)) {
+		return wroteJWT && bt.jwtInFence
+	}
+	nextPos := appendDecodedB64TokenInto(seg, b64Buf, writePos, !hasB64Punct, stats)
+	wroteBest = nextPos > writePos
+	if !wroteJWT && !wroteBest {
+		return false
+	}
+	if wroteJWT && !bt.jwtInFence {
+		return false
+	}
+	if wroteBest && !bt.bestInFence {
+		return false
+	}
+	return true
+}
+
+func appendDecodedB64TokenInto(seg []byte, dst *[512]byte, writePos int, requireSpaceOrOp bool, stats *StreamStats) int {
+	if writePos+8 >= len(dst) {
+		return writePos
+	}
+	var decBuf [512]byte
+	enc := base64.StdEncoding
+	for _, b := range seg {
+		if b == '-' || b == '_' {
+			enc = base64.URLEncoding
+			break
+		}
+	}
+	trimmed := seg
+	if len(trimmed) > 680 {
+		trimmed = trimmed[:680]
+	}
+	if len(trimmed)%4 != 0 {
+		trimmed = bytes.TrimRight(trimmed, "=")
+		enc = base64.RawURLEncoding
+		for _, b := range trimmed {
+			if b == '+' || b == '/' {
+				enc = base64.RawStdEncoding
+				break
+			}
+		}
+	}
+	n, err := enc.Decode(decBuf[:], trimmed)
+	if err != nil || n < 4 {
+		return writePos
+	}
+	printable := 0
+	hasSpaceOrOp := false
+	for i := 0; i < n; i++ {
+		c := decBuf[i]
+		if (c >= 0x20 && c < 0x7f) || c == '\n' || c == '\r' || c == '\t' {
+			printable++
+		}
+		switch c {
+		case ' ', '\'', '"', '<', '>', '(', ')', '=', ';', '/', ':', '$':
+			hasSpaceOrOp = true
+		}
+		decBuf[i] = asciiLowerLUT[c]
+	}
+	isJavaMagic := n >= 4 && decBuf[0] == 0xac && decBuf[1] == 0xed
+	minPrintable := 0.72
+	if requireSpaceOrOp {
+		minPrintable = 0.88
+	}
+	if isJavaMagic || (float64(printable)/float64(n) >= minPrintable && (!requireSpaceOrOp || hasSpaceOrOp)) {
+		if writePos > 0 && writePos < len(dst) {
+			dst[writePos] = ' '
+			writePos++
+		}
+		avail := len(dst) - writePos
+		if n > avail {
+			n = avail
+		}
+		copy(dst[writePos:writePos+n], decBuf[:n])
+		writePos += n
+		stats.B64Len = writePos
+	}
+	return writePos
+}
+
+// ==================== 3-Layer Pipelined Streaming Transducer ====================
+
+func updateTagAge(curAge int, outB byte) int {
+	if outB == '<' {
+		return 0
+	}
+	if outB == '>' || outB == ' ' || outB == '\n' {
+		return -1
+	}
+	if curAge >= 0 {
+		return curAge + 1
+	}
+	return -1
+}
+
+func pushTrail(trail *[10]byte, tlen *uint8, b byte) {
+	if *tlen < 10 {
+		trail[*tlen] = b
+		*tlen++
+		return
+	}
+	copy(trail[:9], trail[1:])
+	trail[9] = b
+}
+
+func hasPctHexIn(src []byte) bool {
+	for i := 0; i+2 < len(src); i++ {
+		if src[i] == '%' && unhexByte(src[i+1]) >= 0 && unhexByte(src[i+2]) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+var trimWSLUT = [256]bool{
+	' ':  true,
+	'\t': true,
+	'\n': true,
+	'\v': true,
+	'\f': true,
+	'\r': true,
+}
+
+type trimAccum struct {
+	firstNonWS      int
+	lastNonWS       int
+	firstByte       byte
+	lastByte        byte
+	blanksSeen      int
+	blanksCommitted int
+	nlSeen          int
+	nlCommitted     int
+}
+
+func (ta *trimAccum) reset() {
+	ta.firstNonWS = -1
+	ta.lastNonWS = -1
+	ta.firstByte = 0
+	ta.lastByte = 0
+	ta.blanksSeen = 0
+	ta.blanksCommitted = 0
+	ta.nlSeen = 0
+	ta.nlCommitted = 0
+}
+
+func (ta *trimAccum) step(i int, b byte) {
+	if trimWSLUT[b] {
+		if ta.firstNonWS >= 0 {
+			if b == ' ' {
+				ta.blanksSeen++
+			} else if b == '\n' {
+				ta.nlSeen++
+			}
+		}
+		return
+	}
+	if ta.firstNonWS < 0 {
+		ta.firstNonWS = i
+		ta.firstByte = b
+	} else {
+		ta.blanksCommitted += ta.blanksSeen
+		ta.nlCommitted += ta.nlSeen
+		ta.blanksSeen = 0
+		ta.nlSeen = 0
+	}
+	ta.lastNonWS = i
+	ta.lastByte = b
+}
+
+func (ta *trimAccum) finish(totalLen int) TrackTrimStats {
+	if ta.firstNonWS < 0 {
+		return TrackTrimStats{
+			FirstNonWS: -1,
+			LastNonWS:  -1,
+			LeadWS:     totalLen,
+		}
+	}
+	return TrackTrimStats{
+		FirstNonWS:   ta.firstNonWS,
+		LastNonWS:    ta.lastNonWS,
+		TrimLen:      ta.lastNonWS - ta.firstNonWS + 1,
+		LeadWS:       ta.firstNonWS,
+		TrailWS:      totalLen - 1 - ta.lastNonWS,
+		FirstByte:    ta.firstByte,
+		LastByte:     ta.lastByte,
+		TrimSpaces:   ta.blanksCommitted,
+		TrimNewlines: ta.nlCommitted,
+	}
+}
+
+func accumNormByteStats(b byte, idx int, sd *streamDecoder, stats *StreamStats) {
+	stats.NormByteMask[b>>6] |= uint64(1) << (b & 63)
+	sd.normTrimAcc.step(idx, b)
+	if b >= 0x80 || sd.decUTF8State != 0 {
+		sd.decUTF8State = stepUTF8State(sd.decUTF8State, b)
+	}
+	switch {
+	case b >= '0' && b <= '9':
+		stats.NormDigits++
+	case b >= 'a' && b <= 'z':
+		stats.NormAlphas++
+		if b == 'a' || b == 'e' || b == 'i' || b == 'o' || b == 'u' {
+			stats.NormVowels++
+		}
+	case b >= 'A' && b <= 'Z':
+		stats.NormAlphas++
+		if b == 'A' || b == 'E' || b == 'I' || b == 'O' || b == 'U' {
+			stats.NormVowels++
+		}
+	case b == ' ':
+		stats.NormBlanks++
+		stats.NormSpaces++
+	case b == '\t' || b == '\r' || b == '\v' || b == '\f':
+		stats.NormSpaces++
+	case b == '\n':
+		stats.NormSpaces++
+		stats.NormNewlines++
+	case b == '/':
+		stats.NormSlashes++
+		stats.NormSymbols++
+	case b >= 0x80:
+		stats.NormHighBytes++
+	case b >= 0x20 && b != 0x7f:
+		stats.NormSymbols++
+	}
+}
+
+type streamDecoder struct {
+	forked    bool
+	seenSpace bool
+	s0Changed bool
+	s0NextIdx int
+	decLimit  int
+
+	s0 stage0State
+	q1 decodeStageBuf
+	q2 decodeStageBuf
+
+	s0Trail    [10]byte
+	s0TrailLen uint8
+	s1Trail    [10]byte
+	s1TrailLen uint8
+	s2Trail    [10]byte
+	s2TrailLen uint8
+
+	s1CSSHexRun        bool
+	s1TagAge           int
+	s2CSSHexRun        bool
+	s2TagAge           int
+	s1FlagsChecked     bool
+	s1StripJSONSplit   bool
+	s1StripShellDblBS  bool
+	s1StripShellEmptyQ bool
+	s1StripEscELBraces bool
+	s2FlagsChecked     bool
+	s2StripJSONSplit   bool
+	s2StripShellDblBS  bool
+	s2StripShellEmptyQ bool
+	s2StripEscELBraces bool
+
+	q2Changed    bool
+	q3Changed    bool
+	normOut      int
+	decUTF8State uint8
+	normTrimAcc  trimAccum
+}
+
+func (sd *streamDecoder) reset(decLimit int) {
+	sd.forked = false
+	sd.seenSpace = false
+	sd.s0Changed = false
+	sd.s0NextIdx = 0
+	sd.decLimit = decLimit
+	sd.s0.reset()
+	sd.q1.ensure(decodeStageBufCap)
+	sd.q2.ensure(decodeStageBufCap)
+	sd.q1.reset()
+	sd.q2.reset()
+	sd.s0TrailLen = 0
+	sd.s1TrailLen = 0
+	sd.s2TrailLen = 0
+	sd.s1CSSHexRun = false
+	sd.s1TagAge = -1
+	sd.s2CSSHexRun = false
+	sd.s2TagAge = -1
+	sd.s1FlagsChecked = false
+	sd.s1StripJSONSplit = false
+	sd.s1StripShellDblBS = false
+	sd.s1StripShellEmptyQ = false
+	sd.s1StripEscELBraces = false
+	sd.s2FlagsChecked = false
+	sd.s2StripJSONSplit = false
+	sd.s2StripShellDblBS = false
+	sd.s2StripShellEmptyQ = false
+	sd.s2StripEscELBraces = false
+	sd.q2Changed = false
+	sd.q3Changed = false
+	sd.normOut = 0
+	sd.decUTF8State = 0
+	sd.normTrimAcc.reset()
+}
+
+func (sd *streamDecoder) pushNormByte(b byte, rf, rt int32, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
+	if sd.normOut >= len(normBuf) {
+		return
+	}
+	idx := sd.normOut
+	normBuf[idx] = b
+	normRawFrom[idx] = rf
+	normRawTo[idx] = rt
+	accumNormByteStats(b, idx, sd, stats)
+	sd.normOut = idx + 1
+	stats.NormLen = sd.normOut
+}
+
+func (sd *streamDecoder) drainQ2(atEOF bool, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
+	minKeep := 1080
+	if atEOF {
+		minKeep = 0
+	}
+	if !sd.s2FlagsChecked && sd.q2.tail-sd.q2.head > minKeep {
+		sd.s2FlagsChecked = true
+		jSplit, dBS, emptyQ, escEL := computeShortStripFlags(sd.q2.data[sd.q2.head:sd.q2.tail])
+		sd.s2StripJSONSplit = sd.s1StripJSONSplit || jSplit
+		sd.s2StripShellDblBS = sd.s1StripShellDblBS || dBS
+		sd.s2StripShellEmptyQ = sd.s1StripShellEmptyQ || emptyQ
+		sd.s2StripEscELBraces = sd.s1StripEscELBraces || escEL
+	}
+	for sd.q2.tail-sd.q2.head > minKeep {
+		h := sd.q2.head
+		res := decodeOneStep(
+			sd.q2.data[h:sd.q2.tail],
+			sd.s2Trail[:sd.s2TrailLen],
+			2,
+			false,
+			sd.s2StripJSONSplit,
+			sd.s2StripShellDblBS,
+			sd.s2StripShellEmptyQ,
+			sd.s2StripEscELBraces,
+			sd.s2CSSHexRun,
+			sd.s2TagAge,
+			stats,
+		)
+		if res.consumed <= 0 {
+			res.consumed = 1
+		}
+		if h+res.consumed > sd.q2.tail {
+			res.consumed = sd.q2.tail - h
+		}
+		rf := sd.q2.rawFrom[h]
+		rt := sd.q2.rawTo[h+res.consumed-1]
+		sd.q2.head += res.consumed
+		sd.s2CSSHexRun = res.inCSSHex
+		if res.changed {
+			sd.q3Changed = true
+			if sd.s2TagAge >= 0 {
+				sd.s2TagAge += res.emitLen
+			}
+		} else if res.emitLen == 1 {
+			sd.s2TagAge = updateTagAge(sd.s2TagAge, res.emit[0])
+		}
+		for e := 0; e < res.emitLen; e++ {
+			b := res.emit[e]
+			pushTrail(&sd.s2Trail, &sd.s2TrailLen, b)
+			sd.pushNormByte(b, rf, rt, normBuf, normRawFrom, normRawTo, stats)
+		}
+	}
+}
+
+func (sd *streamDecoder) drainQ1(atEOF bool, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
+	minKeep := 1080
+	if atEOF {
+		minKeep = 0
+	}
+	if !sd.s1FlagsChecked && sd.q1.tail-sd.q1.head > minKeep {
+		sd.s1FlagsChecked = true
+		jSplit, dBS, emptyQ, escEL := computeShortStripFlags(sd.q1.data[sd.q1.head:sd.q1.tail])
+		sd.s1StripJSONSplit = sd.s0.stripJSONSplit || jSplit
+		sd.s1StripShellDblBS = sd.s0.stripShellDblBS || dBS
+		sd.s1StripShellEmptyQ = sd.s0.stripShellEmptyQ || emptyQ
+		sd.s1StripEscELBraces = sd.s0.stripEscELBraces || escEL
+	}
+	for sd.q1.tail-sd.q1.head > minKeep {
+		h := sd.q1.head
+		res := decodeOneStep(
+			sd.q1.data[h:sd.q1.tail],
+			sd.s1Trail[:sd.s1TrailLen],
+			1,
+			false,
+			sd.s1StripJSONSplit,
+			sd.s1StripShellDblBS,
+			sd.s1StripShellEmptyQ,
+			sd.s1StripEscELBraces,
+			sd.s1CSSHexRun,
+			sd.s1TagAge,
+			stats,
+		)
+		if res.consumed <= 0 {
+			res.consumed = 1
+		}
+		if h+res.consumed > sd.q1.tail {
+			res.consumed = sd.q1.tail - h
+		}
+		rf := sd.q1.rawFrom[h]
+		rt := sd.q1.rawTo[h+res.consumed-1]
+		sd.q1.head += res.consumed
+		sd.s1CSSHexRun = res.inCSSHex
+		if res.changed {
+			sd.q2Changed = true
+			if sd.s1TagAge >= 0 {
+				sd.s1TagAge += res.emitLen
+			}
+		} else if res.emitLen == 1 {
+			sd.s1TagAge = updateTagAge(sd.s1TagAge, res.emit[0])
+		}
+		for e := 0; e < res.emitLen; e++ {
+			b := res.emit[e]
+			if sd.q2.tail >= len(sd.q2.data)-4 {
+				sd.drainQ2(false, normBuf, normRawFrom, normRawTo, stats)
+			}
+			sd.q2.push(b, rf, rt)
+			pushTrail(&sd.s1Trail, &sd.s1TrailLen, b)
+		}
+	}
+	if atEOF && !sd.q2Changed && sd.normOut == 0 {
+		rem := sd.q2.tail - sd.q2.head
+		if rem > 0 {
+			avail := len(normBuf) - sd.normOut
+			if rem > avail {
+				rem = avail
+			}
+			copy(normBuf[sd.normOut:sd.normOut+rem], sd.q2.data[sd.q2.head:sd.q2.head+rem])
+			copy(normRawFrom[sd.normOut:sd.normOut+rem], sd.q2.rawFrom[sd.q2.head:sd.q2.head+rem])
+			copy(normRawTo[sd.normOut:sd.normOut+rem], sd.q2.rawTo[sd.q2.head:sd.q2.head+rem])
+			for k := 0; k < rem; k++ {
+				idx := sd.normOut + k
+				accumNormByteStats(normBuf[idx], idx, sd, stats)
+			}
+			sd.normOut += rem
+			sd.q2.head += rem
+			stats.NormLen = sd.normOut
+		}
+		return
+	}
+	sd.drainQ2(atEOF, normBuf, normRawFrom, normRawTo, stats)
+}
+
+func (sd *streamDecoder) stepRawByte(raw []byte, i int, normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
+	if i >= sd.decLimit {
+		return
+	}
+	b := raw[i]
+	if !sd.forked {
+		if escapeCandLUT[b] && hasEscapeTriggerAt(raw, i, sd.decLimit) {
+			if !sd.s0.queryPlusChecked {
+				sd.s0.queryPlusChecked = true
+				sd.s0.convertQueryPlus = !sd.seenSpace && bytes.IndexByte(raw[i:sd.decLimit], ' ') < 0 && hasPctHexIn(raw[i:sd.decLimit])
+			}
+			if !sd.s0.shortFlagsChecked {
+				sd.s0.shortFlagsChecked = true
+				sd.s0.stripJSONSplit, sd.s0.stripShellDblBS, sd.s0.stripShellEmptyQ, sd.s0.stripEscELBraces = computeShortStripFlags(raw[:sd.decLimit])
+			}
+			// Build temporary lookbehind from raw[:i] to verify this trigger truly decodes at i
+			var tmpTrail [10]byte
+			tLen := 0
+			startT := i - 10
+			if startT < 0 {
+				startT = 0
+			}
+			hasPrePlus := false
+			if sd.s0.convertQueryPlus {
+				for k := 0; k < i; k++ {
+					if raw[k] == '+' {
+						hasPrePlus = true
+						break
+					}
+				}
+			}
+			for k := startT; k < i; k++ {
+				ch := asciiLowerLUT[raw[k]]
+				if sd.s0.convertQueryPlus && ch == '+' {
+					ch = ' '
+				}
+				tmpTrail[tLen] = ch
+				tLen++
+			}
+			tagAge := -1
+			if i > 0 {
+				startTag := i - 25
+				if startTag < 0 {
+					startTag = 0
+				}
+				for k := startTag; k < i; k++ {
+					tagAge = updateTagAge(tagAge, asciiLowerLUT[raw[k]])
+				}
+			}
+			var probeStats StreamStats
+			probeStats.CommentHits = stats.CommentHits
+			res := decodeOneStep(
+				raw[i:sd.decLimit],
+				tmpTrail[:tLen],
+				0,
+				sd.s0.convertQueryPlus,
+				sd.s0.stripJSONSplit,
+				sd.s0.stripShellDblBS,
+				sd.s0.stripShellEmptyQ,
+				sd.s0.stripEscELBraces,
+				false,
+				tagAge,
+				&probeStats,
+			)
+			if !res.changed && !hasPrePlus {
+				if b == ' ' {
+					sd.seenSpace = true
+				}
+				return
+			}
+			// True decode fork: backfill [0..i) and apply step at i
+			sd.forked = true
+			for k := 0; k < i; k++ {
+				outB := asciiLowerLUT[raw[k]]
+				if sd.s0.convertQueryPlus && raw[k] == '+' {
+					outB = ' '
+					sd.s0Changed = true
+				}
+				if sd.q1.tail >= len(sd.q1.data)-4 {
+					sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
+				}
+				sd.q1.push(outB, int32(k), int32(k+1))
+				pushTrail(&sd.s0Trail, &sd.s0TrailLen, outB)
+				sd.s0.tagOpenAge = updateTagAge(sd.s0.tagOpenAge, outB)
+			}
+			sd.s0NextIdx = i
+		} else {
+			if b == ' ' {
+				sd.seenSpace = true
+			}
+			return
+		}
+	}
+
+	if i == sd.s0NextIdx {
+		res := decodeOneStep(
+			raw[i:sd.decLimit],
+			sd.s0Trail[:sd.s0TrailLen],
+			0,
+			sd.s0.convertQueryPlus,
+			sd.s0.stripJSONSplit,
+			sd.s0.stripShellDblBS,
+			sd.s0.stripShellEmptyQ,
+			sd.s0.stripEscELBraces,
+			sd.s0.inCSSHexRun,
+			sd.s0.tagOpenAge,
+			stats,
+		)
+		if res.consumed <= 0 {
+			res.consumed = 1
+		}
+		if i+res.consumed > sd.decLimit {
+			res.consumed = sd.decLimit - i
+		}
+		sd.s0.inCSSHexRun = res.inCSSHex
+		if res.changed {
+			sd.s0Changed = true
+			if sd.s0.tagOpenAge >= 0 {
+				sd.s0.tagOpenAge += res.emitLen
+			}
+		} else if res.emitLen == 1 {
+			sd.s0.tagOpenAge = updateTagAge(sd.s0.tagOpenAge, res.emit[0])
+		}
+		rf := int32(i)
+		rt := int32(i + res.consumed)
+		for e := 0; e < res.emitLen; e++ {
+			outB := res.emit[e]
+			if sd.q1.tail >= len(sd.q1.data)-4 {
+				sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
+			}
+			sd.q1.push(outB, rf, rt)
+			pushTrail(&sd.s0Trail, &sd.s0TrailLen, outB)
+		}
+		sd.s0NextIdx = i + res.consumed
+		if sd.q1.tail-sd.q1.head >= 1080 {
+			sd.drainQ1(false, normBuf, normRawFrom, normRawTo, stats)
+		}
+	}
+}
+
+func (sd *streamDecoder) finish(normBuf []byte, normRawFrom, normRawTo []int32, stats *StreamStats) {
+	if !sd.forked || !sd.s0Changed {
+		stats.HasDecoded = false
+		stats.NormLen = 0
+		stats.NestedLayers = 0
+		stats.NormTrim = TrackTrimStats{FirstNonWS: -1, LastNonWS: -1}
+		stats.NormValidUTF8 = true
+		return
+	}
+	sd.drainQ1(true, normBuf, normRawFrom, normRawTo, stats)
+	stats.HasDecoded = true
+	stats.NormLen = sd.normOut
+	stats.NormTrim = sd.normTrimAcc.finish(sd.normOut)
+	stats.NormValidUTF8 = sd.decUTF8State == 0
+	layers := 1
+	if sd.q2Changed {
+		layers = 2
+	}
+	if sd.q3Changed {
+		layers = 3
+	}
+	stats.NestedLayers = layers
+}
