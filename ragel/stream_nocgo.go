@@ -38,3 +38,7 @@ func (p *Program) runC99RawFast(
 ) int {
 	return i
 }
+
+func (p *Program) runC99TrackFast(_ []byte, cur, _ int, _ *Scratch, _ *trackRuntime) int {
+	return cur
+}

@@ -11,12 +11,23 @@
 #define RAGEL_PENDING_WORDS 2
 #define RAGEL_MAX_SLOTS 128
 #define RAGEL_MAX_REGS 128
+#define RAGEL_MAX_CATEGORIES 16
+#define RAGEL_CTX_CODE_FENCE_MASK 0x0003U
+#define RAGEL_STEP_HIST_SLOTS 4
+#define RAGEL_DIRTY_CHAIN_WORDS 4
 
 enum {
     RAGEL_AC_YIELD = 0,
     RAGEL_AC_GLUSHKOV_PRECLASS = 1,
     RAGEL_AC_TRIM_SUFFIX = 2,
     RAGEL_AC_PURE_LEAF = 3
+};
+
+enum {
+    RAGEL_GATE_NONE = 0,
+    RAGEL_GATE_TOGGLE = 1,
+    RAGEL_GATE_ENTER = 2,
+    RAGEL_GATE_EXIT = 3
 };
 
 enum {
@@ -59,12 +70,31 @@ typedef struct {
 } ragel_c_guard;
 
 typedef struct {
+    uint16_t chain_id;
+    uint8_t  step_idx;
+    int32_t  max_gap;
+} ragel_c_advance_edge;
+
+typedef struct {
+    uint32_t step_base;
+    uint32_t opt_mask;
+    uint8_t  total_steps;
+} ragel_c_chain_meta;
+
+typedef struct {
     uint32_t guard_start;
     uint32_t guard_end;
     uint32_t flag_start;
     uint32_t flag_end;
     uint32_t slot_start;
     uint32_t slot_end;
+    uint32_t adv_start;
+    uint32_t adv_end;
+    uint32_t ent_start;
+    uint32_t ent_end;
+    uint16_t g_flag;
+    uint8_t  g_op;
+    uint8_t  primary_cat;
 } ragel_c_pure_bind;
 
 typedef struct {
@@ -174,6 +204,13 @@ typedef struct {
     uint8_t  *raw_bytes_pool;
     uint32_t raw_bytes_pool_len;
 
+    ragel_c_chain_meta *chains;
+    uint32_t num_chains;
+    uint16_t *entry_pool;
+    uint32_t entry_pool_len;
+    ragel_c_advance_edge *adv_pool;
+    uint32_t adv_pool_len;
+
     uint64_t starter_mask[4];
     uint64_t starter_accept1_mask[4];
     uint64_t starter_union_next[256][4];
@@ -193,20 +230,30 @@ typedef struct {
 
 typedef struct {
     int32_t pos;
+    int32_t scan_limit;
     int32_t n;
     int32_t half;
     int32_t dec_limit;
     int32_t win_step;
     int32_t next_win_end;
 
-    uint8_t collect_morph;
-    uint8_t has_role_lut;
-    uint8_t need_quote_bracket;
-    uint8_t enable_sketch12;
-    uint8_t enable_b64;
-    uint8_t enable_inline_decode;
-    uint8_t in_fence;
-    uint8_t sd_seen_space;
+    uint8_t  track_only;
+    uint8_t  collect_morph;
+    uint8_t  has_role_lut;
+    uint8_t  need_quote_bracket;
+    uint8_t  enable_sketch12;
+    uint8_t  enable_b64;
+    uint8_t  enable_inline_decode;
+    uint8_t  sd_seen_space;
+    uint16_t ctx;
+    uint16_t total_fence_toggles;
+
+    // 1st-order Category & 2nd-order Bigram state
+    uint8_t  has_prev_cat;
+    uint8_t  prev_cat;
+    int32_t  prev_cat_from;
+    uint16_t dirty_cat_mask;
+    uint16_t dirty_bigram_row;
 
     // Trim accumulator
     int32_t first_non_ws;
@@ -265,6 +312,8 @@ typedef struct {
     uint32_t dirty_flag_words;
     uint64_t dirty_slot_mask[2];
     uint64_t dirty_reg_mask[2];
+    uint64_t dirty_chain_mask[RAGEL_DIRTY_CHAIN_WORDS];
+    uint64_t raw_byte_mask[4];
 
     // Automaton states
     int32_t  ac_state;
@@ -282,6 +331,7 @@ typedef struct {
 } ragel_c_scan_state;
 
 int ragel_c_init_tables(int dummy);
+void ragel_c_set_win24_lut(double log2_24, const double *clog2c25);
 ragel_c_prog *ragel_c_prog_alloc(void);
 void ragel_c_prog_free(ragel_c_prog *p);
 
@@ -297,6 +347,12 @@ int ragel_c_prog_set_ac_outputs(
     const ragel_c_slot_delta *slots, uint32_t slots_len,
     const uint64_t *masks, uint32_t masks_len,
     const uint8_t *raw_bytes, uint32_t raw_bytes_len
+);
+int ragel_c_prog_set_chains(
+    ragel_c_prog *p,
+    const ragel_c_chain_meta *chains, uint32_t num_chains,
+    const uint16_t *entries, uint32_t entries_len,
+    const ragel_c_advance_edge *advs, uint32_t advs_len
 );
 void ragel_c_prog_set_starters(ragel_c_prog *p, const uint64_t *mask4, const uint64_t *accept1_4, const uint64_t *union_next_1024);
 int ragel_c_prog_set_starter_nfas(
@@ -341,7 +397,21 @@ int32_t ragel_scan_raw_fast(
     uint64_t *pend_exact_flags,
     uint64_t *pend_exact_unf,
     uint64_t *pend_suffix_flags,
-    uint64_t *pend_suffix_unf
+    uint64_t *pend_suffix_unf,
+    uint16_t *cat_hits16,
+    uint16_t *bigram256,
+    int32_t *step_last_to,
+    int32_t *step_unfenced_to,
+    int32_t *step_unf_start,
+    uint8_t *max_step_reached,
+    uint8_t *max_unfenced_step,
+    int32_t *last_hit_end,
+    int32_t *last_unfenced_end,
+    uint16_t *chain_hits,
+    uint16_t *unfenced_hits,
+    uint16_t *fenced_hits,
+    int32_t *unfenced_span_from,
+    int32_t *unfenced_span_to
 );
 
 #endif

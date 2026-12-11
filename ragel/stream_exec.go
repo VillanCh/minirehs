@@ -108,7 +108,7 @@ type trackRuntime struct {
 	dirtyFlagWords uint32
 	dirtySlotMask  [2]uint64
 	dirtyRegMask   [2]uint64
-	dirtyChainMask uint64
+	dirtyChainMask [DirtyChainWords]uint64
 	dirtyCatMask   uint16
 	dirtyBigramRow uint16
 }
@@ -142,9 +142,9 @@ func (tr *trackRuntime) clearPendingTrim() {
 
 func (tr *trackRuntime) init(nc, ns int, p *Program) {
 	tr.prog = p
-	tr.stepLastTo = make([]int32, ns)
-	tr.stepUnfencedTo = make([]int32, ns)
-	tr.stepUnfStart = make([]int32, ns)
+	tr.stepLastTo = make([]int32, ns*stepHistSlots)
+	tr.stepUnfencedTo = make([]int32, ns*stepHistSlots)
+	tr.stepUnfStart = make([]int32, ns*stepHistSlots)
 	tr.maxStepReached = make([]uint8, nc)
 	tr.maxUnfencedStep = make([]uint8, nc)
 	tr.lastHitEnd = make([]int32, nc)
@@ -188,7 +188,8 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 				tr.regs[i] = 0
 			}
 		}
-		for i := 0; i < ns; i++ {
+		nSlots := ns * stepHistSlots
+		for i := 0; i < nSlots; i++ {
 			tr.stepLastTo[i] = -1
 			tr.stepUnfencedTo[i] = -1
 			tr.stepUnfStart[i] = -1
@@ -238,34 +239,43 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 				tr.dirtyRegMask[w] = 0
 			}
 		}
-		if nc <= 64 {
-			if cm := tr.dirtyChainMask; cm != 0 {
-				for cm != 0 {
-					cid := bits.TrailingZeros64(cm)
-					cm &= cm - 1
-					base := int(p.chainStepBase[cid])
-					L := int(p.totalSteps[cid])
-					for k := 0; k < L; k++ {
-						tr.stepLastTo[base+k] = -1
-						tr.stepUnfencedTo[base+k] = -1
-						tr.stepUnfStart[base+k] = -1
+		if nc <= DirtyChainWords*64 {
+			for cw := 0; cw < DirtyChainWords; cw++ {
+				if cm := tr.dirtyChainMask[cw]; cm != 0 {
+					wBase := cw << 6
+					for cm != 0 {
+						cid := wBase + bits.TrailingZeros64(cm)
+						cm &= cm - 1
+						if cid >= nc {
+							break
+						}
+						base := int(p.chainStepBase[cid])
+						L := int(p.totalSteps[cid])
+						offLo := base << 2
+						offHi := (base + L) << 2
+						for s := offLo; s < offHi; s++ {
+							tr.stepLastTo[s] = -1
+							tr.stepUnfencedTo[s] = -1
+							tr.stepUnfStart[s] = -1
+						}
+						tr.maxStepReached[cid] = 0
+						tr.maxUnfencedStep[cid] = 0
+						tr.lastHitEnd[cid] = -1
+						tr.lastUnfencedEnd[cid] = -1
+						tr.chainHits[cid] = 0
+						tr.unfencedHits[cid] = 0
+						tr.fencedHits[cid] = 0
+						tr.chainDepth[cid] = 0
+						tr.unfencedDepth[cid] = 0
+						tr.unfencedSpanFrom[cid] = -1
+						tr.unfencedSpanTo[cid] = -1
 					}
-					tr.maxStepReached[cid] = 0
-					tr.maxUnfencedStep[cid] = 0
-					tr.lastHitEnd[cid] = -1
-					tr.lastUnfencedEnd[cid] = -1
-					tr.chainHits[cid] = 0
-					tr.unfencedHits[cid] = 0
-					tr.fencedHits[cid] = 0
-					tr.chainDepth[cid] = 0
-					tr.unfencedDepth[cid] = 0
-					tr.unfencedSpanFrom[cid] = -1
-					tr.unfencedSpanTo[cid] = -1
+					tr.dirtyChainMask[cw] = 0
 				}
-				tr.dirtyChainMask = 0
 			}
 		} else {
-			for i := 0; i < ns; i++ {
+			nSlots := ns * stepHistSlots
+			for i := 0; i < nSlots; i++ {
 				tr.stepLastTo[i] = -1
 				tr.stepUnfencedTo[i] = -1
 				tr.stepUnfStart[i] = -1
@@ -283,7 +293,7 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 				tr.unfencedSpanFrom[i] = -1
 				tr.unfencedSpanTo[i] = -1
 			}
-			tr.dirtyChainMask = 0
+			tr.dirtyChainMask = [DirtyChainWords]uint64{}
 		}
 		if catM := tr.dirtyCatMask; catM != 0 {
 			for catM != 0 {
@@ -335,7 +345,7 @@ func (tr *trackRuntime) reset(nc, ns int, initCtx ContextFlag, p *Program, skipS
 				tr.subs[bit].Reset()
 			}
 		}
-		tr.activeSubMask = autoSubs
+		tr.activeSubMask = autoSubs &^ p.subEOFOnlyMask
 		tr.subEnteredMask = autoSubs
 	} else {
 		tr.activeSubMask = 0
@@ -667,56 +677,47 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 		L := int(p.totalSteps[cid])
 		optMask := p.chainOptMask[cid]
 
-		prevTo := tr.stepLastTo[base+k-1]
-		if prevTo >= 0 {
-			gap := mFrom - prevTo
-			if gap >= -1 && mTo > prevTo && (adv.maxGap <= 0 || gap <= adv.maxGap) {
-				if cid < 64 {
-					tr.dirtyChainMask |= uint64(1) << cid
+		if matchPrevStepTo(tr.stepLastTo, base+k-1, mFrom, mTo, adv.maxGap, false) {
+			if (cid >> 6) < DirtyChainWords {
+				tr.dirtyChainMask[cid>>6] |= uint64(1) << (cid & 63)
+			}
+			reachK := propagateOptionalSteps(tr.stepLastTo, base, k, L, optMask, mTo)
+			if uint8(reachK+1) > tr.maxStepReached[cid] {
+				tr.maxStepReached[cid] = uint8(reachK + 1)
+			}
+			if reachK+1 == L && mTo > tr.lastHitEnd[cid] {
+				tr.lastHitEnd[cid] = mTo
+				if tr.chainHits[cid] < 0xffff {
+					tr.chainHits[cid]++
 				}
-				reachK := propagateOptionalSteps(tr.stepLastTo, base, k, L, optMask, mTo)
-				if uint8(reachK+1) > tr.maxStepReached[cid] {
-					tr.maxStepReached[cid] = uint8(reachK + 1)
-				}
-				if reachK+1 == L && mTo > tr.lastHitEnd[cid] {
-					tr.lastHitEnd[cid] = mTo
-					if tr.chainHits[cid] < 0xffff {
-						tr.chainHits[cid]++
-					}
-					if isFenced && tr.fencedHits[cid] < 0xffff {
-						tr.fencedHits[cid]++
-					}
+				if isFenced && tr.fencedHits[cid] < 0xffff {
+					tr.fencedHits[cid]++
 				}
 			}
 		}
 
 		if !isFenced {
-			prevUTo := tr.stepUnfencedTo[base+k-1]
-			if prevUTo >= 0 {
-				gapU := mFrom - prevUTo
-				if gapU >= -1 && mTo > prevUTo && (adv.maxGap <= 0 || gapU <= adv.maxGap) {
-					if cid < 64 {
-						tr.dirtyChainMask |= uint64(1) << cid
-					}
-					origStart := tr.stepUnfStart[base+k-1]
-					if origStart < 0 {
-						origStart = mFrom
-					}
-					reachUK := propagateOptionalStepsWithStart(tr.stepUnfencedTo, tr.stepUnfStart, base, k, L, optMask, mTo, origStart)
-					if uint8(reachUK+1) >= tr.maxUnfencedStep[cid] {
-						if uint8(reachUK+1) > tr.maxUnfencedStep[cid] || tr.unfencedSpanFrom[cid] < 0 {
-							tr.unfencedSpanFrom[cid] = origStart
-							tr.unfencedSpanTo[cid] = mTo
-						}
-						tr.maxUnfencedStep[cid] = uint8(reachUK + 1)
-					}
-					if reachUK+1 == L && mTo > tr.lastUnfencedEnd[cid] {
-						tr.lastUnfencedEnd[cid] = mTo
+			if origStart, ok := matchPrevStepToWithStart(tr.stepUnfencedTo, tr.stepUnfStart, base+k-1, mFrom, mTo, adv.maxGap, false); ok {
+				if (cid >> 6) < DirtyChainWords {
+					tr.dirtyChainMask[cid>>6] |= uint64(1) << (cid & 63)
+				}
+				if origStart < 0 {
+					origStart = mFrom
+				}
+				reachUK := propagateOptionalStepsWithStart(tr.stepUnfencedTo, tr.stepUnfStart, base, k, L, optMask, mTo, origStart)
+				if uint8(reachUK+1) >= tr.maxUnfencedStep[cid] {
+					if uint8(reachUK+1) > tr.maxUnfencedStep[cid] || tr.unfencedSpanFrom[cid] < 0 {
 						tr.unfencedSpanFrom[cid] = origStart
 						tr.unfencedSpanTo[cid] = mTo
-						if tr.unfencedHits[cid] < 0xffff {
-							tr.unfencedHits[cid]++
-						}
+					}
+					tr.maxUnfencedStep[cid] = uint8(reachUK + 1)
+				}
+				if reachUK+1 == L && mTo > tr.lastUnfencedEnd[cid] {
+					tr.lastUnfencedEnd[cid] = mTo
+					tr.unfencedSpanFrom[cid] = origStart
+					tr.unfencedSpanTo[cid] = mTo
+					if tr.unfencedHits[cid] < 0xffff {
+						tr.unfencedHits[cid]++
 					}
 				}
 			}
@@ -729,8 +730,8 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 		base := int(p.chainStepBase[cid])
 		L := int(p.totalSteps[cid])
 		optMask := p.chainOptMask[cid]
-		if cid < 64 {
-			tr.dirtyChainMask |= uint64(1) << cid
+		if (cid >> 6) < DirtyChainWords {
+			tr.dirtyChainMask[cid>>6] |= uint64(1) << (cid & 63)
 		}
 
 		reach0 := propagateOptionalSteps(tr.stepLastTo, base, 0, L, optMask, mTo)
@@ -753,6 +754,9 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 				tr.maxUnfencedStep[cid] = uint8(reachU0 + 1)
 				tr.unfencedSpanFrom[cid] = mFrom
 				tr.unfencedSpanTo[cid] = mTo
+			} else if uint8(reachU0+1) == tr.maxUnfencedStep[cid] && tr.maxUnfencedStep[cid] < uint8(L) &&
+				mTo == tr.unfencedSpanTo[cid] && (tr.unfencedSpanFrom[cid] < 0 || mFrom < tr.unfencedSpanFrom[cid]) {
+				tr.unfencedSpanFrom[cid] = mFrom
 			}
 			if reachU0+1 == L && mTo > tr.lastUnfencedEnd[cid] {
 				tr.lastUnfencedEnd[cid] = mTo
@@ -761,6 +765,8 @@ func (p *Program) applyBindingEffects(tr *trackRuntime, b *patBinding, mFrom, mT
 				if tr.unfencedHits[cid] < 0xffff {
 					tr.unfencedHits[cid]++
 				}
+			} else if reachU0+1 == L && mTo == tr.lastUnfencedEnd[cid] && mTo == tr.unfencedSpanTo[cid] && mFrom < tr.unfencedSpanFrom[cid] {
+				tr.unfencedSpanFrom[cid] = mFrom
 			}
 		}
 	}
@@ -1884,17 +1890,23 @@ func (p *Program) finalizeTrackEOF(sc *Scratch, tr *trackRuntime, trackKind Trac
 	}
 
 	// 5. Materialize chain depth fractions & machine onEOF.
-	if p.numChains <= 64 {
-		cmask := tr.dirtyChainMask
-		for cmask != 0 {
-			cid := bits.TrailingZeros64(cmask)
-			cmask &= cmask - 1
-			inv := p.invTotalSteps[cid]
-			if ms := tr.maxStepReached[cid]; ms > 0 {
-				tr.chainDepth[cid] = float32(ms) * inv
-			}
-			if mu := tr.maxUnfencedStep[cid]; mu > 0 {
-				tr.unfencedDepth[cid] = float32(mu) * inv
+	if p.numChains <= DirtyChainWords*64 {
+		for cw := 0; cw < DirtyChainWords; cw++ {
+			cmask := tr.dirtyChainMask[cw]
+			wBase := cw << 6
+			for cmask != 0 {
+				cid := wBase + bits.TrailingZeros64(cmask)
+				cmask &= cmask - 1
+				if cid >= p.numChains {
+					break
+				}
+				inv := p.invTotalSteps[cid]
+				if ms := tr.maxStepReached[cid]; ms > 0 {
+					tr.chainDepth[cid] = float32(ms) * inv
+				}
+				if mu := tr.maxUnfencedStep[cid]; mu > 0 {
+					tr.unfencedDepth[cid] = float32(mu) * inv
+				}
 			}
 		}
 	} else {
@@ -2236,10 +2248,34 @@ func ensureStreamDecodeBufs(sc *Scratch, decCap int) {
 }
 
 var (
-	c99MinBytes  = 24
-	c99MinChunk  = 24
+	c99MinBytes  = 12
+	c99MinChunk  = 12
 	c99SkipBytes = 8
 )
+
+func (p *Program) stepTrackSlice(sc *Scratch, tr *trackRuntime, trackKind TrackKind, raw, trackBuf []byte, cur, limit int) int {
+	useC99 := p.hasC99Fast() && limit-cur >= c99MinChunk && len(trackBuf) <= 0x7fffffff
+	skipUntil := cur
+	for cur < limit {
+		if useC99 && cur >= skipUntil && limit-cur >= c99MinChunk &&
+			tr.curMachine == MachineMain && len(tr.runners) == 0 &&
+			tr.activeDFAMask == 0 && tr.activeSubMask == 0 {
+			newCur := p.runC99TrackFast(trackBuf, cur, limit, sc, tr)
+			if newCur-cur < c99SkipBytes {
+				skipUntil = newCur + c99SkipBytes
+			}
+			if newCur > cur {
+				cur = newCur
+				if cur >= limit {
+					break
+				}
+			}
+		}
+		p.stepTrackByte(sc, tr, trackKind, raw, trackBuf, cur)
+		cur++
+	}
+	return cur
+}
 
 // ScanStream executes the complete Ragel-style single-pass engine over data:
 //   - Optional online byte morphology, UTF-8 validity, sliding window entropy, and 12-d N-gram sketches
@@ -2371,6 +2407,7 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 		// 1. Optional online morphology, UTF-8 DFA, roles, and bracket/quote state
 		if collectMorph {
 			freq[b]++
+			sc.Stats.RawByteMask[b>>6] |= uint64(1) << (b & 63)
 			if roleLUT != nil {
 				role := int(roleLUT[b])
 				if i < half {
@@ -2599,82 +2636,80 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 					decTrackReady = true
 				}
 				normView := sc.normBuf[:sc.sd.normOut]
-				for decTrackCursor < sc.sd.normOut-decLookaheadLag {
-					p.stepTrackByte(sc, &sc.decTrack, TrackDecoded, data, normView, decTrackCursor)
-					decTrackCursor++
-				}
+				decTrackCursor = p.stepTrackSlice(sc, &sc.decTrack, TrackDecoded, data, normView, decTrackCursor, sc.sd.normOut-decLookaheadLag)
 			}
 		}
 	}
 
 	sc.Stats.RawTrim = rawTrimAcc.finish(n)
 
-	// EOF finalization: morphology reduction over 256 buckets + RawTrack
+	// EOF finalization: sparse morphology reduction over non-zero RawByteMask buckets + RawTrack
 	if collectMorph {
-		for c := 0; c < 256; c++ {
-			cnt := int(freq[c])
-			freq[c] = 0
-			if cnt == 0 {
-				sc.Stats.Freq[c] = 0
-				continue
-			}
-			sc.Stats.RawByteMask[c>>6] |= uint64(1) << (uint(c) & 63)
-			if cnt > 0xffff {
-				sc.Stats.Freq[c] = 0xffff
-			} else {
-				sc.Stats.Freq[c] = uint16(cnt)
-			}
-			switch {
-			case c >= '0' && c <= '9':
-				sc.Stats.Digits += cnt
-				sc.Stats.HexChars += cnt
-				sc.Stats.B64Chars += cnt
-			case c >= 'a' && c <= 'z':
-				sc.Stats.Alphas += cnt
-				sc.Stats.Lowers += cnt
-				if c <= 'f' {
+		for w := 0; w < 4; w++ {
+			base := w << 6
+			for m := sc.Stats.RawByteMask[w]; m != 0; {
+				bit := bits.TrailingZeros64(m)
+				m &= m - 1
+				c := base | bit
+				cnt := int(freq[c])
+				freq[c] = 0
+				if cnt > 0xffff {
+					sc.Stats.Freq[c] = 0xffff
+				} else {
+					sc.Stats.Freq[c] = uint16(cnt)
+				}
+				switch {
+				case c >= '0' && c <= '9':
+					sc.Stats.Digits += cnt
 					sc.Stats.HexChars += cnt
-				}
-				sc.Stats.B64Chars += cnt
-				if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
-					sc.Stats.Vowels += cnt
-				}
-			case c >= 'A' && c <= 'Z':
-				sc.Stats.Alphas += cnt
-				sc.Stats.Uppers += cnt
-				if c <= 'F' {
-					sc.Stats.HexChars += cnt
-				}
-				sc.Stats.B64Chars += cnt
-				if c == 'A' || c == 'E' || c == 'I' || c == 'O' || c == 'U' {
-					sc.Stats.Vowels += cnt
-				}
-			case c == ' ':
-				sc.Stats.Spaces += cnt
-			case c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
-				sc.Stats.Spaces += cnt
-				sc.Stats.WeirdSpaces += cnt
-			case c < 0x20 || c == 0x7f:
-				sc.Stats.Ctrls += cnt
-			case c >= 0x80:
-				sc.Stats.HighBytes += cnt
-			default:
-				sc.Stats.Symbols += cnt
-				sc.Stats.DistinctSyms++
-				switch c {
-				case '+', '=', '-', '_':
 					sc.Stats.B64Chars += cnt
-				case '/':
+				case c >= 'a' && c <= 'z':
+					sc.Stats.Alphas += cnt
+					sc.Stats.Lowers += cnt
+					if c <= 'f' {
+						sc.Stats.HexChars += cnt
+					}
 					sc.Stats.B64Chars += cnt
-					sc.Stats.Slashes += cnt
-				case '\\':
-					sc.Stats.Backslashes += cnt
-				case '\'':
-					sc.Stats.QuotesSingle += cnt
-				case '"':
-					sc.Stats.QuotesDouble += cnt
-				case '`':
-					sc.Stats.QuotesTick += cnt
+					if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' {
+						sc.Stats.Vowels += cnt
+					}
+				case c >= 'A' && c <= 'Z':
+					sc.Stats.Alphas += cnt
+					sc.Stats.Uppers += cnt
+					if c <= 'F' {
+						sc.Stats.HexChars += cnt
+					}
+					sc.Stats.B64Chars += cnt
+					if c == 'A' || c == 'E' || c == 'I' || c == 'O' || c == 'U' {
+						sc.Stats.Vowels += cnt
+					}
+				case c == ' ':
+					sc.Stats.Spaces += cnt
+				case c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f':
+					sc.Stats.Spaces += cnt
+					sc.Stats.WeirdSpaces += cnt
+				case c < 0x20 || c == 0x7f:
+					sc.Stats.Ctrls += cnt
+				case c >= 0x80:
+					sc.Stats.HighBytes += cnt
+				default:
+					sc.Stats.Symbols += cnt
+					sc.Stats.DistinctSyms++
+					switch c {
+					case '+', '=', '-', '_':
+						sc.Stats.B64Chars += cnt
+					case '/':
+						sc.Stats.B64Chars += cnt
+						sc.Stats.Slashes += cnt
+					case '\\':
+						sc.Stats.Backslashes += cnt
+					case '\'':
+						sc.Stats.QuotesSingle += cnt
+					case '"':
+						sc.Stats.QuotesDouble += cnt
+					case '`':
+						sc.Stats.QuotesTick += cnt
+					}
 				}
 			}
 		}
@@ -2717,10 +2752,7 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 				decTrackReady = true
 			}
 			normView := sc.normBuf[:sc.Stats.NormLen]
-			for decTrackCursor < sc.Stats.NormLen {
-				p.stepTrackByte(sc, &sc.decTrack, TrackDecoded, data, normView, decTrackCursor)
-				decTrackCursor++
-			}
+			decTrackCursor = p.stepTrackSlice(sc, &sc.decTrack, TrackDecoded, data, normView, decTrackCursor, sc.Stats.NormLen)
 			p.finalizeTrackEOF(sc, &sc.decTrack, TrackDecoded, data, normView)
 			if sc.decTrack.totalFenceToggles > 0 || (sc.decTrack.ctx&CtxCodeFenceMask) != 0 {
 				sc.Stats.HasFences = true
@@ -2746,9 +2778,7 @@ func (p *Program) ScanStream(data []byte, initCtx ContextFlag, opts StreamOption
 				}
 				sc.b64Sketch.finish(&sc.Stats.B64Sketch12)
 			}
-			for bi := 0; bi < len(b64Slice); bi++ {
-				p.stepTrackByte(sc, &sc.b64Track, TrackBase64, data, b64Slice, bi)
-			}
+			p.stepTrackSlice(sc, &sc.b64Track, TrackBase64, data, b64Slice, 0, len(b64Slice))
 			p.finalizeTrackEOF(sc, &sc.b64Track, TrackBase64, data, b64Slice)
 		}
 	}
@@ -2763,8 +2793,15 @@ func (sc *Scratch) resetStats(bytesTotal int, opts StreamOptions) {
 	st := &sc.Stats
 	st.BytesTotal = bytesTotal
 	if sc.statsDirtyMorph {
-		if !opts.CollectMorphology {
-			st.Freq = [256]uint16{}
+		for w := 0; w < 4; w++ {
+			base := w << 6
+			for m := st.RawByteMask[w]; m != 0; {
+				bit := bits.TrailingZeros64(m)
+				m &= m - 1
+				st.Freq[base|bit] = 0
+			}
+		}
+		if !opts.CollectMorphology || bytesTotal == 0 {
 			sc.statsDirtyMorph = false
 		}
 		st.Digits = 0
