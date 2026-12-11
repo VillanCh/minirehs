@@ -1012,6 +1012,9 @@ func compileGlushkovPattern(expr string, flags minirehs.Flag, localPat uint16) (
 		gp.lastAny1 = gp.lastAny[0]
 		gp.follow1 = make([]uint64, npos)
 		gp.excFollow1 = make([]uint64, npos)
+		if gp.hasZW {
+			gp.excFlw = make([][8]uint64, npos)
+		}
 		for p := 0; p < npos; p++ {
 			flw := gp.follow[p][0]
 			gp.follow1[p] = flw
@@ -1026,8 +1029,13 @@ func compileGlushkovPattern(expr string, flags minirehs.Flag, localPat uint16) (
 			if flw != 0 {
 				gp.excMask1 |= uint64(1) << p
 				gp.excFollow1[p] = flw
+				if gp.hasZW {
+					gp.excFlw[p][0] = flw
+				}
 			}
 		}
+		gp.chainTgt[0] = gp.chainTarget1
+		gp.excMask[0] = gp.excMask1
 	} else {
 		gp.excFlw = make([][8]uint64, npos)
 		for p := 0; p < npos; p++ {

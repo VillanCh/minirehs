@@ -6,6 +6,11 @@ import (
 	"github.com/yaklang/minirehs"
 )
 
+type scratchFixed struct {
+	rawFreq   [256]uint32
+	win24Freq [256]uint8
+}
+
 // Scratch holds reusable, zero-allocation per-goroutine buffers and scan results
 // for executing a compiled *Program.
 type Scratch struct {
@@ -35,24 +40,24 @@ type Scratch struct {
 	TotalFenceToggles uint16
 
 	// Streaming state-machine tracks, inline multi-layer decoder, and online statistical accumulators:
-	Stats            StreamStats
-	rawTrack         trackRuntime
-	decTrack         trackRuntime
-	b64Track         trackRuntime
-	normBuf          []byte
-	normRawFrom      []int32
-	normRawTo        []int32
-	b64Buf           [512]byte
-	curQuoteByte     byte
-	curBracketDepth  int
-	sd               streamDecoder
-	rawSketch        sketchAccum
-	decSketch        sketchAccum
-	b64Sketch        sketchAccum
-	b64State         b64Tracker
-	actx             ActionCtx
-	rawFreq          [256]uint32
-	win24Freq        [256]uint8
+	Stats           StreamStats
+	rawTrack        trackRuntime
+	decTrack        trackRuntime
+	b64Track        trackRuntime
+	normBuf         []byte
+	normSpan        []int32
+	normRawFrom     []int32
+	normRawTo       []int32
+	b64Buf          [512]byte
+	curQuoteByte    byte
+	curBracketDepth int
+	sd              streamDecoder
+	rawSketch       sketchAccum
+	decSketch       sketchAccum
+	b64Sketch       sketchAccum
+	b64State        b64Tracker
+	actx            ActionCtx
+	scratchFixed
 	cgo              cgoScratch
 	statsDirtyMorph  bool
 	statsDirtyRoles  bool
@@ -75,6 +80,7 @@ func (p *Program) NewScratch() (*Scratch, error) {
 	}
 	nc := p.numChains
 	ns := p.totalStepSlots
+	normSpan := make([]int32, 2*DefaultMaxDecodeBytes)
 	sc := &Scratch{
 		rehsScratch:      rs,
 		hitBuf:           make([]minirehs.Match, 0, 128),
@@ -93,8 +99,9 @@ func (p *Program) NewScratch() (*Scratch, error) {
 		UnfencedSpanFrom: make([]int32, nc),
 		UnfencedSpanTo:   make([]int32, nc),
 		normBuf:          make([]byte, DefaultMaxDecodeBytes),
-		normRawFrom:      make([]int32, DefaultMaxDecodeBytes),
-		normRawTo:        make([]int32, DefaultMaxDecodeBytes),
+		normSpan:         normSpan,
+		normRawFrom:      normSpan[:DefaultMaxDecodeBytes],
+		normRawTo:        normSpan[DefaultMaxDecodeBytes : 2*DefaultMaxDecodeBytes],
 	}
 	sc.rawTrack.init(nc, ns, p)
 	sc.decTrack.init(nc, ns, p)

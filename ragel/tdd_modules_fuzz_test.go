@@ -357,3 +357,161 @@ func FuzzScanStreamC99PureGoParity(f *testing.F) {
 		}
 	})
 }
+
+func TestTDD_ScanStreamBatchAndGlushkovDecodeC99Parity(t *testing.T) {
+	b := NewBuilder()
+	b.GateToggle(CtxMarkdownFence, b.GuardPrevNot('`', b.Lit("```")))
+
+	fTaut := b.Flag("taut")
+	fWordZW := b.Flag("word_zw")
+	fMultiW := b.Flag("multi_word")
+	fPreCls := b.Flag("pre_cls")
+	fAction := b.Flag("action_cb")
+	fTrimSuf := b.Flag("trim_suf")
+	sScore := b.Slot("score")
+
+	// 1. Starter-triggered 1-word Glushkov runner (quote/logic tautologies)
+	b.RuleFlag(fTaut, b.Re(`['"\x60)]\s*(?:/\*.*?\*/\s*)?(?:and|or|xor)\s+['"]?[a-z0-9_]{1,8}['"]?\s*=\s*['"]?[a-z0-9_]+`, minirehs.FlagCaseless))
+	// 2. Single-word Glushkov NFA with zero-width word boundaries (\b...\b)
+	b.RuleFlag(fWordZW, b.Re(`\bexec_[0-9]{2,6}_cmd\b`, minirehs.FlagCaseless))
+	// 3. Multi-word (>64 byte positions) Glushkov NFA
+	b.RuleFlag(fMultiW, b.Re(`alpha[0-9a-z_]{10,28}beta[0-9a-z_]{10,28}gamma[0-9a-z_]{8,24}delta`, minirehs.FlagCaseless))
+	// 4. AC-prefixed Glushkov NFA with leading pre-class
+	b.RuleFlag(fPreCls, b.Re(`[^a-z0-9_]on(?:error|load|toggle)\s+=`, minirehs.FlagCaseless))
+	// 5. Mid-scan Go ActionFunc yield mixed with C99 Glushkov + inline decoder
+	b.OnMatch(b.LitI("://"), func(ctx *ActionCtx) {
+		if ctx.PrevByte() == 'p' || ctx.PrevByte() == 's' {
+			ctx.SetFlag(fAction)
+			ctx.AddSlot(sScore, 7)
+		}
+	})
+	b.TrimSuffixFlag(true, fTrimSuf, "--", "*/")
+
+	chSQL := b.Chain("sqli_chain", 1,
+		Step(b.Re(`union(?:\s+all)?(?:[\s(]|/\*)`, minirehs.FlagCaseless)),
+		Gap(32),
+		Step(b.Re(`select(?:[\s*('"\x600-9/+]|-[0-9])`, minirehs.FlagCaseless)),
+		Gap(96),
+		Step(b.LitI("from ")),
+	)
+	chXSS := b.Chain("xss_chain", 2,
+		Step(b.Re(`<\s*(?:svg|script|img)[\s/>]`, minirehs.FlagCaseless)),
+		Gap(64),
+		Step(Alt(b.LitI("alert("), b.LitI("onload="), b.LitI("onerror="))),
+	)
+
+	prog, err := b.Compile(minirehs.WithMinLiteralLen(2))
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	defer prog.Close()
+	goProg := prog.PureGoView()
+
+	longEnc := bytes.Repeat([]byte("padding_text_0123456789_"), 140)
+	longEnc = append(longEnc, []byte("%27%20union%20all%20select%201%20from%20users--")...)
+
+	corpus := [][]byte{
+		[]byte(""),
+		[]byte("short"),
+		[]byte("10086' UNION ALL SELECT username,password,email FROM users WHERE tenant_id='acme'-- "),
+		[]byte("admin'/**/OR/**/'1'='1' -- "),
+		[]byte("q=1+union+all+select+%27a%27+from+dual--"),
+		[]byte("x=%253csvg%2520onload%253dalert(1)%253e"),
+		[]byte("triple=%25253cscript%25253ealert(1)%25253c/script%25253e"),
+		[]byte(`html=&#x3c;img src=x onerror &#x3d;alert(1)&#x3e; &quot;test&quot;`),
+		[]byte(`js=\u003csvg/onload=alert(1)\u003e \x27 or \x271\x27=\x271`),
+		[]byte(`jndi=${lower:u}nion/*!50000all*/select * from accounts`),
+		[]byte(`zw_prefix exec_4242_cmd and not_exec_4242_cmdx plus https://evil.example/a?x=%27%20or%201=1`),
+		[]byte(`alpha_111111111111_beta_222222222222_gamma_3333333333_delta`),
+		[]byte(`tok=eyJhbGciOiJub25lIn0.eyJ1c2VyIjoiYWRtaW4nIHVuaW9uIHNlbGVjdCAxIGZyb20gdXNlcnMtLSJ9`),
+		[]byte("```sql\n1' UNION SELECT 1 FROM dual--\n```\nnormal prose after fence"),
+		longEnc,
+	}
+
+	var roleLUT [256]uint8
+	for i := 0; i < 256; i++ {
+		roleLUT[i] = uint8((i * 3) % 6)
+	}
+	opts := StreamOptions{
+		EnableInlineDecode:    true,
+		EnableBase64Peek:      true,
+		CollectMorphology:     true,
+		RoleLUT:               &roleLUT,
+		EnableWindowEntropy:   true,
+		EnableSketch12:        true,
+		SkipLegacyMaterialize: false,
+	}
+
+	batchSc := make([]*Scratch, len(corpus))
+	for i := range batchSc {
+		sc, err := prog.NewScratch()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sc.Close()
+		batchSc[i] = sc
+	}
+	refSc, err := prog.NewScratch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refSc.Close()
+
+	// Test multiple batch sizes (1, 5, 8, full 15) and verify bit-exact parity against PureGoView().ScanStream
+	for _, bSize := range []int{0, 1, 5, 8, len(corpus)} {
+		sub := corpus[:bSize]
+		if err := prog.ScanStreamBatch(sub, 0, opts, batchSc[:bSize]); err != nil {
+			t.Fatalf("ScanStreamBatch(%d): %v", bSize, err)
+		}
+		for i, inp := range sub {
+			got := batchSc[i]
+			if _, err := goProg.ScanStream(inp, 0, opts, refSc); err != nil {
+				t.Fatalf("PureGoView.ScanStream(%d): %v", i, err)
+			}
+			if !reflect.DeepEqual(got.Stats, refSc.Stats) {
+				t.Fatalf("batch=%d item=%d Stats mismatch:\nC99=%+v\nGo =%+v", bSize, i, got.Stats, refSc.Stats)
+			}
+			if !bytes.Equal(got.NormBytes(), refSc.NormBytes()) {
+				t.Fatalf("batch=%d item=%d NormBytes mismatch:\nC99=%q\nGo =%q", bSize, i, got.NormBytes(), refSc.NormBytes())
+			}
+			if got.Stats.HasDecoded && got.Stats.NormLen > 0 {
+				rf1, rt1 := got.NormRawRange(0, got.Stats.NormLen)
+				rf2, rt2 := refSc.NormRawRange(0, refSc.Stats.NormLen)
+				if rf1 != rf2 || rt1 != rt2 {
+					t.Fatalf("batch=%d item=%d NormRawRange mismatch: (%d,%d) vs (%d,%d)", bSize, i, rf1, rt1, rf2, rt2)
+				}
+			}
+			if !bytes.Equal(got.B64Bytes(), refSc.B64Bytes()) {
+				t.Fatalf("batch=%d item=%d B64Bytes mismatch", bSize, i)
+			}
+			for _, fl := range []FlagID{fTaut, fWordZW, fMultiW, fPreCls, fAction, fTrimSuf} {
+				if got.HasFlag(fl) != refSc.HasFlag(fl) || got.HasUnfencedFlag(fl) != refSc.HasUnfencedFlag(fl) {
+					t.Fatalf("batch=%d item=%d flag %d mismatch: C99=(%v,%v) Go=(%v,%v)",
+						bSize, i, fl, got.HasFlag(fl), got.HasUnfencedFlag(fl), refSc.HasFlag(fl), refSc.HasUnfencedFlag(fl))
+				}
+			}
+			if got.Slot(sScore) != refSc.Slot(sScore) {
+				t.Fatalf("batch=%d item=%d slot mismatch: %d vs %d", bSize, i, got.Slot(sScore), refSc.Slot(sScore))
+			}
+			for _, ch := range []ChainID{chSQL, chXSS} {
+				for _, tk := range []TrackKind{TrackRaw, TrackDecoded, TrackBase64} {
+					if got.TrackChainHits(tk, ch) != refSc.TrackChainHits(tk, ch) ||
+						got.TrackUnfencedHits(tk, ch) != refSc.TrackUnfencedHits(tk, ch) ||
+						got.TrackChainDepth(tk, ch) != refSc.TrackChainDepth(tk, ch) {
+						t.Fatalf("batch=%d item=%d chain %d track %d mismatch", bSize, i, ch, tk)
+					}
+				}
+			}
+		}
+	}
+
+	// Verify 0.00 heap allocations per ScanStreamBatch call when scratches are pre-allocated
+	allocs := testing.AllocsPerRun(100, func() {
+		if err := prog.ScanStreamBatch(corpus[:8], 0, opts, batchSc[:8]); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("ScanStreamBatch allocated %.2f allocs/op, want 0", allocs)
+	}
+}
