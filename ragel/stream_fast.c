@@ -1712,7 +1712,10 @@ static RAGEL_NOINLINE double ragel_win24_entropy(const uint8_t *seg, uint8_t *f)
             sum += ragel_win24_clog2c[c];
         }
     }
-    double h = ragel_win24_log2_24 - sum * (1.0 / 24.0);
+    /* volatile rounding barrier: forbid FMA contraction (GCC defaults to -ffp-contract=fast on
+     * arm64), keeping C99 bit-exact with the Pure-Go float64() barrier on every GOARCH. */
+    volatile double scaled = sum * (1.0 / 24.0);
+    double h = ragel_win24_log2_24 - scaled;
     return h < 0.0 ? 0.0 : h;
 }
 

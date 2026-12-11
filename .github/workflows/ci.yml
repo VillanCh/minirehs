@@ -95,8 +95,10 @@ jobs:
         env:
           CGO_ENABLED: "1"
         run: |
-          go test -race -count=1 ./ragel/... ./examples/...
-          go test -race -count=1 -skip "TestMVS.*(Diag|Potential|Dump)|TestProgram(Corpus|Baseline|Route|Consumer|System)" .
+          go test -race -count=1 -timeout 20m ./ragel/... ./examples/...
+          # Heavy full-corpus MVS backend oracles (multi-minute even without -race) are covered
+          # race-free by the regular Test matrix; keep the race detector on concurrency-relevant suites.
+          go test -race -count=1 -timeout 25m -skip "TestMVS.*(Diag|Potential|Dump|Oracle)|TestProgram(Corpus|Baseline|Route|Consumer|System)" .
 
       - name: Run Pure-Go Fallback Suite (CGO_ENABLED=0)
         env:
